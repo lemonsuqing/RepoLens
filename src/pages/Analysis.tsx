@@ -1,10 +1,11 @@
-import React, { useEffect, useState, useRef } from 'react';
+import React, { useEffect, useState, useRef, useCallback } from 'react';
 import { useSearchParams, useNavigate } from 'react-router-dom';
-import { ArrowLeft, Search, Github, AlertCircle, Loader2, Sparkles, Code2, Layers, FileCode2, CheckCircle, LayoutPanelLeft, Code, GitMerge } from 'lucide-react';
+import { ArrowLeft, Search, Github, AlertCircle, Loader2, Sparkles, Code2, Layers, FileCode2, CheckCircle, LayoutPanelLeft, Code, GitMerge, BarChart3 } from 'lucide-react';
 import { parseGithubUrl, fetchRepoTree, fetchFileContent, FileNode } from '../lib/github';
 import { FileTree } from '../components/FileTree';
 import { CodeViewer } from '../components/CodeViewer';
-import { analyzeRepoFiles, analyzeEntryFile, analyzeSubFunctions, AIAnalysisResult, SubFunctionAnalysisResult } from '../lib/ai';
+import { analyzeRepoFiles, analyzeEntryFile, analyzeSubFunctions, AIAnalysisResult, RecursiveAnalysisNode, getMaxRecursionDepth } from '../lib/ai';
+import { recursiveAnalyze, getAnalysisStats, RecursiveAnalysisConfig } from '../lib/recursiveAnalyzer';
 import { ActivityLog, LogEntry } from '../components/ActivityLog';
 import { Panorama } from '../components/Panorama';
 
@@ -30,8 +31,9 @@ export const Analysis: React.FC = () => {
   const [confirmedEntryFile, setConfirmedEntryFile] = useState<{path: string, reason: string} | null>(null);
   const [isAnalyzingEntry, setIsAnalyzingEntry] = useState(false);
 
-  const [subFunctionAnalysis, setSubFunctionAnalysis] = useState<SubFunctionAnalysisResult | null>(null);
+  const [subFunctionAnalysis, setSubFunctionAnalysis] = useState<RecursiveAnalysisNode | null>(null);
   const [isAnalyzingSubFunctions, setIsAnalyzingSubFunctions] = useState(false);
+  const [analysisProgress, setAnalysisProgress] = useState<{current: string, count: number} | null>(null);
 
   const [showFileTree, setShowFileTree] = useState(true);
   const [showCodeViewer, setShowCodeViewer] = useState(true);
@@ -39,6 +41,11 @@ export const Analysis: React.FC = () => {
 
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const initializedUrl = useRef<string | null>(null);
+  
+  // 缓存文件内容
+  const fileContentCache = useRef<Map<string, string>>(new Map());
+  const allFilePathsRef = useRef<string[]>([]);
+  const repoInfoRef = useRef<{owner: string, repo: string} | null>(null);
 
   const addLog = (title: string, message: string, details?: any, type: LogEntry['type'] = 'info') => {
     setLogs(prev => [...prev, {
@@ -65,6 +72,10 @@ export const Analysis: React.FC = () => {
     setSelectedFile(null);
     setFileContent('');
     setLogs([]);
+    setAiAnalysis(null);
+    setConfirmedEntryFile(null);
+    setSubFunctionAnalysis(null);
+    fileContentCache.current.clear();
 
     addLog('GitHub 校验', '正在校验 URL...', { url }, 'info');
     const repoInfo = parseGithubUrl(url);
@@ -73,6 +84,7 @@ export const Analysis: React.FC = () => {
       addLog('GitHub 校验', 'URL 格式无效', { url }, 'error');
       return;
     }
+    repoInfoRef.current = repoInfo;
     addLog('GitHub 校验', 'URL 校验通过', repoInfo, 'success');
 
     setIsLoadingTree(true);
@@ -103,6 +115,7 @@ export const Analysis: React.FC = () => {
     };
 
     const allPaths = extractFilePaths(tree);
+    allFilePathsRef.current = allPaths;
     addLog('文件过滤', '已提取所有文件路径', { totalFiles: allPaths.length }, 'info');
 
     const codeExtensions = ['.js', '.jsx', '.ts', '.tsx', '.py', '.go', '.java', '.c', '.cpp', '.h', '.hpp', '.cs', '.rs', '.rb', '.php', '.swift', '.kt', '.json', '.yml', '.yaml', '.toml', '.xml', '.gradle', '.sql', '.sh', '.bat', '.ps1', '.html', '.css', '.scss', '.less', '.vue', '.svelte'];
@@ -115,7 +128,7 @@ export const Analysis: React.FC = () => {
 
     addLog('文件过滤', '已过滤出代码文件', { totalCodeFiles: codeFiles.length, files: codeFiles }, 'success');
 
-    const filesToAnalyze = codeFiles.slice(0, 1000); // Limit to 1000 files
+    const filesToAnalyze = codeFiles.slice(0, 1000);
 
     if (filesToAnalyze.length === 0) {
       setAiError('未找到代码文件。');
@@ -163,7 +176,7 @@ export const Analysis: React.FC = () => {
     for (const filePath of potentialFiles) {
       addLog('入口研判', `开始获取文件内容: ${filePath}`, null, 'info');
       try {
-        const content = await fetchFileContent(repoInfo.owner, repoInfo.repo, filePath);
+        const content = await fetchFileContentWithCache(repoInfo.owner, repoInfo.repo, filePath);
         
         const lines = content.split('\n');
         let contentToSend = content;
@@ -210,39 +223,358 @@ export const Analysis: React.FC = () => {
     setIsAnalyzingEntry(false);
 
     if (foundEntryPath && foundEntryContent) {
-      await performSubFunctionAnalysis(foundEntryPath, foundEntryContent, analysisResult.summary, allPaths);
+      await performRecursiveAnalysis(foundEntryPath, foundEntryContent, analysisResult);
     }
   };
 
-  const performSubFunctionAnalysis = async (filePath: string, fileContent: string, summary: string, allPaths: string[]) => {
+  // 带缓存的文件内容获取
+  const fetchFileContentWithCache = async (owner: string, repo: string, path: string): Promise<string> => {
+    const cacheKey = `${owner}/${repo}/${path}`;
+    if (fileContentCache.current.has(cacheKey)) {
+      return fileContentCache.current.get(cacheKey)!;
+    }
+    const content = await fetchFileContent(owner, repo, path);
+    fileContentCache.current.set(cacheKey, content);
+    return content;
+  };
+
+  // 执行递归分析
+  const performRecursiveAnalysis = async (
+    filePath: string,
+    fileContent: string,
+    analysisResult: AIAnalysisResult
+  ) => {
     setIsAnalyzingSubFunctions(true);
-    addLog('子函数分析', `开始提取入口函数的关键子函数调用链路: ${filePath}`, null, 'info');
+    setAnalysisProgress(null);
+    
+    const maxDepth = getMaxRecursionDepth();
+    addLog('递归分析', `开始递归分析函数调用链，最大深度: ${maxDepth}`, { filePath, maxDepth }, 'info');
+
+    let analyzedCount = 0;
+
+    const config: RecursiveAnalysisConfig = {
+      maxDepth,
+      onProgress: (node, action) => {
+        const actionMessages: Record<string, string> = {
+          'start_analyzing': '正在分析',
+          'analysis_complete': '分析完成',
+          'skipped_max_depth': '跳过(达到最大深度)',
+          'skipped_system_function': '跳过(系统函数)',
+          'skipped_drill_down': '跳过(无需下钻)',
+          'skipped_not_found': '跳过(未找到定义)',
+          'error': '分析出错',
+        };
+        
+        if (action === 'analysis_complete' || action === 'skipped_max_depth' || action === 'skipped_system_function' || action === 'skipped_drill_down' || action === 'skipped_not_found') {
+          analyzedCount++;
+        }
+        
+        setAnalysisProgress({
+          current: node.functionName,
+          count: analyzedCount,
+        });
+      },
+      fetchFileContent: async (path: string) => {
+        if (!repoInfoRef.current) throw new Error('Repo info not available');
+        return fetchFileContentWithCache(repoInfoRef.current.owner, repoInfoRef.current.repo, path);
+      },
+    };
 
     try {
-      const subAnalysis = await analyzeSubFunctions(
+      // 首先获取入口函数
+      const initialAnalysis = await analyzeSubFunctions(
         inputUrl,
-        summary,
+        analysisResult.summary,
         filePath,
         fileContent,
-        allPaths
+        allFilePathsRef.current
       );
 
-      setSubFunctionAnalysis(subAnalysis.result);
+      addLog('递归分析', `入口函数分析完成: ${initialAnalysis.result.entryFunction.name}`, {
+        subFunctionsCount: initialAnalysis.result.subFunctions.length,
+      }, 'success');
+
+      // 创建根节点
+      const rootNode: RecursiveAnalysisNode = {
+        id: 'root',
+        functionName: initialAnalysis.result.entryFunction.name,
+        filePath,
+        description: initialAnalysis.result.entryFunction.description,
+        drillDown: 1,
+        depth: 0,
+        status: 'completed',
+        children: [],
+      };
+
+      // 递归分析每个子函数
+      for (const subFn of initialAnalysis.result.subFunctions) {
+        if (subFn.drillDown === -1) {
+          rootNode.children.push({
+            id: Math.random().toString(36).substring(2, 9),
+            functionName: subFn.name,
+            filePath: subFn.file,
+            description: subFn.description,
+            drillDown: subFn.drillDown,
+            depth: 1,
+            status: 'skipped',
+            statusReason: '标记为无需下钻分析的函数',
+            children: [],
+          });
+          continue;
+        }
+
+        // 定位并分析子函数
+        try {
+          const childNode = await analyzeSubFunctionRecursively(
+            subFn,
+            filePath,
+            1,
+            config,
+            analysisResult
+          );
+          rootNode.children.push(childNode);
+        } catch (err: any) {
+          rootNode.children.push({
+            id: Math.random().toString(36).substring(2, 9),
+            functionName: subFn.name,
+            filePath: subFn.file,
+            description: subFn.description,
+            drillDown: subFn.drillDown,
+            depth: 1,
+            status: 'error',
+            statusReason: err.message,
+            children: [],
+          });
+        }
+      }
+
+      setSubFunctionAnalysis(rootNode);
       
-      let parsedResponse = subAnalysis.rawResponse;
-      try { parsedResponse = JSON.parse(subAnalysis.rawResponse); } catch(e) {}
-      
-      addLog('子函数分析', `子函数分析完成，共发现 ${subAnalysis.result.subFunctions.length} 个关键子函数`, {
-        entryFunction: subAnalysis.result.entryFunction,
-        subFunctionsCount: subAnalysis.result.subFunctions.length,
-        request: subAnalysis.rawRequest,
-        response: parsedResponse
+      const stats = getAnalysisStats(rootNode);
+      addLog('递归分析', `递归分析完成`, {
+        总节点数: stats.totalNodes,
+        已分析: stats.analyzedNodes,
+        已跳过: stats.skippedNodes,
+        错误: stats.errorNodes,
+        最大深度: stats.maxDepthReached,
       }, 'success');
 
     } catch (err: any) {
-      addLog('子函数分析', `子函数分析失败`, { error: err.message }, 'error');
+      addLog('递归分析', `递归分析失败`, { error: err.message }, 'error');
     } finally {
       setIsAnalyzingSubFunctions(false);
+      setAnalysisProgress(null);
+    }
+  };
+
+  // 递归分析子函数
+  const analyzeSubFunctionRecursively = async (
+    subFn: { name: string; file: string; description: string; drillDown: number },
+    parentFilePath: string,
+    depth: number,
+    config: RecursiveAnalysisConfig,
+    analysisResult: AIAnalysisResult
+  ): Promise<RecursiveAnalysisNode> => {
+    const maxDepth = getMaxRecursionDepth();
+    
+    // 检查深度限制
+    if (depth > maxDepth) {
+      return {
+        id: Math.random().toString(36).substring(2, 9),
+        functionName: subFn.name,
+        filePath: subFn.file,
+        description: subFn.description,
+        drillDown: subFn.drillDown,
+        depth,
+        status: 'skipped',
+        statusReason: `已达到最大递归深度 ${maxDepth}`,
+        children: [],
+      };
+    }
+
+    // 尝试获取文件内容并定位函数
+    let foundContent: string | null = null;
+    let foundFile: string = subFn.file;
+    
+    // 阶段1: 在父文件中搜索
+    try {
+      const parentContent = await config.fetchFileContent(parentFilePath);
+      const lines = parentContent.split('\n');
+      
+      // 简单的函数搜索
+      const functionPatterns = [
+        new RegExp(`(?:function|const|let|var)\\s+${subFn.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*[=(]`, 'm'),
+        new RegExp(`${subFn.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*\\([^)]*\\)\\s*{`, 'm'),
+      ];
+      
+      for (const pattern of functionPatterns) {
+        const match = parentContent.match(pattern);
+        if (match && match.index !== undefined) {
+          const beforeMatch = parentContent.substring(0, match.index);
+          const startLine = beforeMatch.split('\n').length;
+          
+          // 提取函数内容（简单实现）
+          let braceCount = 0;
+          let endLine = startLine;
+          let foundStart = false;
+          
+          for (let i = startLine - 1; i < Math.min(lines.length, startLine + 200); i++) {
+            for (const char of lines[i]) {
+              if (char === '{') { braceCount++; foundStart = true; }
+              else if (char === '}') {
+                braceCount--;
+                if (foundStart && braceCount === 0) {
+                  endLine = i + 1;
+                  break;
+                }
+              }
+            }
+            if (foundStart && braceCount === 0) break;
+          }
+          
+          foundContent = lines.slice(startLine - 1, Math.min(endLine, startLine + 100)).join('\n');
+          foundFile = parentFilePath;
+          break;
+        }
+      }
+    } catch (e) {
+      // 继续尝试其他方法
+    }
+
+    // 阶段2: 尝试猜测的文件
+    if (!foundContent && subFn.file && subFn.file !== 'unknown') {
+      try {
+        const fileContent = await config.fetchFileContent(subFn.file);
+        const lines = fileContent.split('\n');
+        
+        const functionPatterns = [
+          new RegExp(`(?:function|const|let|var|def)\\s+${subFn.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*[=(]`, 'm'),
+          new RegExp(`${subFn.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*\\([^)]*\\)\\s*{`, 'm'),
+        ];
+        
+        for (const pattern of functionPatterns) {
+          const match = fileContent.match(pattern);
+          if (match && match.index !== undefined) {
+            const beforeMatch = fileContent.substring(0, match.index);
+            const startLine = beforeMatch.split('\n').length;
+            
+            let braceCount = 0;
+            let endLine = startLine;
+            let foundStart = false;
+            
+            for (let i = startLine - 1; i < Math.min(lines.length, startLine + 200); i++) {
+              for (const char of lines[i]) {
+                if (char === '{') { braceCount++; foundStart = true; }
+                else if (char === '}') {
+                  braceCount--;
+                  if (foundStart && braceCount === 0) {
+                    endLine = i + 1;
+                    break;
+                  }
+                }
+              }
+              if (foundStart && braceCount === 0) break;
+            }
+            
+            foundContent = lines.slice(startLine - 1, Math.min(endLine, startLine + 100)).join('\n');
+            foundFile = subFn.file;
+            break;
+          }
+        }
+      } catch (e) {
+        // 继续尝试
+      }
+    }
+
+    // 如果找不到函数定义
+    if (!foundContent) {
+      return {
+        id: Math.random().toString(36).substring(2, 9),
+        functionName: subFn.name,
+        filePath: subFn.file,
+        description: subFn.description,
+        drillDown: subFn.drillDown,
+        depth,
+        status: 'skipped',
+        statusReason: '无法找到函数定义位置',
+        children: [],
+      };
+    }
+
+    // 分析函数调用
+    config.onProgress?.({
+      id: Math.random().toString(36).substring(2, 9),
+      functionName: subFn.name,
+      filePath: foundFile,
+      description: '',
+      drillDown: subFn.drillDown,
+      depth,
+      status: 'analyzing',
+      children: [],
+    }, 'start_analyzing');
+
+    try {
+      const analysis = await analyzeSubFunctions(
+        inputUrl,
+        analysisResult.summary,
+        foundFile,
+        foundContent,
+        allFilePathsRef.current
+      );
+
+      const node: RecursiveAnalysisNode = {
+        id: Math.random().toString(36).substring(2, 9),
+        functionName: subFn.name,
+        filePath: foundFile,
+        description: subFn.description,
+        drillDown: subFn.drillDown,
+        depth,
+        status: 'completed',
+        children: [],
+      };
+
+      config.onProgress?.(node, 'analysis_complete');
+
+      // 递归分析子函数
+      for (const childFn of analysis.result.subFunctions) {
+        if (childFn.drillDown === -1 || depth >= maxDepth) {
+          node.children.push({
+            id: Math.random().toString(36).substring(2, 9),
+            functionName: childFn.name,
+            filePath: childFn.file,
+            description: childFn.description,
+            drillDown: childFn.drillDown,
+            depth: depth + 1,
+            status: 'skipped',
+            statusReason: childFn.drillDown === -1 ? '标记为无需下钻分析' : '已达到最大递归深度',
+            children: [],
+          });
+          continue;
+        }
+
+        const childNode = await analyzeSubFunctionRecursively(
+          childFn,
+          foundFile,
+          depth + 1,
+          config,
+          analysisResult
+        );
+        node.children.push(childNode);
+      }
+
+      return node;
+    } catch (err: any) {
+      return {
+        id: Math.random().toString(36).substring(2, 9),
+        functionName: subFn.name,
+        filePath: foundFile,
+        description: subFn.description,
+        drillDown: subFn.drillDown,
+        depth,
+        status: 'error',
+        statusReason: err.message,
+        children: [],
+      };
     }
   };
 
@@ -265,7 +597,7 @@ export const Analysis: React.FC = () => {
     if (!repoInfo) return;
 
     try {
-      const content = await fetchFileContent(repoInfo.owner, repoInfo.repo, node.path);
+      const content = await fetchFileContentWithCache(repoInfo.owner, repoInfo.repo, node.path);
       setFileContent(content);
     } catch (err: any) {
       setFileError(err.message || 'Failed to load file content');
@@ -453,6 +785,44 @@ export const Analysis: React.FC = () => {
                     </ul>
                   )}
                 </div>
+
+                {/* Analysis Progress */}
+                {(isAnalyzingSubFunctions || subFunctionAnalysis) && (
+                  <div>
+                    <div className="flex items-center text-zinc-400 mb-2">
+                      <BarChart3 size={14} className="mr-1.5" />
+                      <span className="font-medium">函数调用链分析</span>
+                    </div>
+                    
+                    {isAnalyzingSubFunctions ? (
+                      <div className="bg-blue-500/10 border border-blue-500/20 p-3 rounded-lg">
+                        <div className="flex items-center text-blue-400 mb-2">
+                          <Loader2 size={14} className="animate-spin mr-2" />
+                          <span className="text-xs">正在递归分析...</span>
+                        </div>
+                        {analysisProgress && (
+                          <div className="text-xs text-zinc-400">
+                            已分析: {analysisProgress.count} 个函数
+                            <br />
+                            当前: {analysisProgress.current}
+                          </div>
+                        )}
+                      </div>
+                    ) : subFunctionAnalysis && (
+                      <div className="bg-emerald-500/10 border border-emerald-500/20 p-3 rounded-lg">
+                        <div className="flex items-center text-emerald-400 mb-2">
+                          <CheckCircle size={14} className="mr-1.5" />
+                          <span className="text-xs font-semibold">递归分析完成</span>
+                        </div>
+                        <div className="text-xs text-zinc-400">
+                          总节点数: {getAnalysisStats(subFunctionAnalysis).totalNodes}
+                          <br />
+                          最大深度: {getAnalysisStats(subFunctionAnalysis).maxDepthReached}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
             ) : (
               <div className="flex-1 border border-dashed border-zinc-800 rounded-xl p-4 flex flex-col items-center justify-center text-zinc-500 text-sm text-center">
@@ -523,12 +893,12 @@ export const Analysis: React.FC = () => {
           <div className="flex-1 bg-zinc-900 relative overflow-hidden">
             <div className="absolute top-0 left-0 right-0 h-10 bg-zinc-900/80 backdrop-blur-sm border-b border-zinc-800 z-10 flex items-center px-4">
               <span className="text-xs font-semibold text-zinc-400 uppercase tracking-wider">
-                全景图
+                函数调用链全景图
               </span>
-              {isAnalyzingSubFunctions && (
-                <div className="ml-3 flex items-center text-purple-400 text-xs">
+              {isAnalyzingSubFunctions && analysisProgress && (
+                <div className="ml-3 flex items-center text-blue-400 text-xs">
                   <Loader2 size={12} className="animate-spin mr-1.5" />
-                  正在分析子函数...
+                  已分析 {analysisProgress.count} 个函数
                 </div>
               )}
             </div>

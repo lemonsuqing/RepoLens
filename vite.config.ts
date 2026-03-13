@@ -11,6 +11,7 @@ export default defineConfig(({mode}) => {
       'process.env.OPENAI_API_KEY': JSON.stringify(env.OPENAI_API_KEY),
       'process.env.OPENAI_BASE_URL': JSON.stringify(env.OPENAI_BASE_URL),
       'process.env.OPENAI_MODEL': JSON.stringify(env.OPENAI_MODEL),
+      'process.env.MAX_RECURSION_DEPTH': JSON.stringify(env.MAX_RECURSION_DEPTH),
     },
     resolve: {
       alias: {

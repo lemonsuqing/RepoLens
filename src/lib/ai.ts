@@ -8,6 +8,123 @@ const client = new OpenAI({
 });
 
 const MODEL = process.env.OPENAI_MODEL || 'LongCat-Flash-Chat';
+const MAX_RECURSION_DEPTH = parseInt(process.env.MAX_RECURSION_DEPTH || '2', 10);
+
+/**
+ * 健壮的 JSON 解析函数
+ * 支持多种容错策略：
+ * 1. 直接解析
+ * 2. 提取 Markdown 代码块中的 JSON
+ * 3. 提取第一个完整的 JSON 对象
+ * 4. 修复常见的 JSON 格式问题
+ */
+function parseJsonRobust<T>(text: string): { success: boolean; data: T | null; error?: string } {
+  if (!text || typeof text !== 'string') {
+    return { success: false, data: null, error: 'Empty or invalid input' };
+  }
+
+  // 策略1: 直接解析
+  try {
+    return { success: true, data: JSON.parse(text) as T };
+  } catch (e) {
+    // 继续尝试其他策略
+  }
+
+  // 策略2: 提取 Markdown 代码块中的 JSON
+  const codeBlockPatterns = [
+    /```json\s*([\s\S]*?)\s*```/i,
+    /```\s*([\s\S]*?)\s*```/i,
+  ];
+  
+  for (const pattern of codeBlockPatterns) {
+    const match = text.match(pattern);
+    if (match && match[1]) {
+      try {
+        return { success: true, data: JSON.parse(match[1].trim()) as T };
+      } catch (e) {
+        // 继续尝试
+      }
+    }
+  }
+
+  // 策略3: 提取第一个完整的 JSON 对象
+  const jsonPatterns = [
+    // 匹配 {...} 格式的对象
+    /\{[\s\S]*\}/,
+    // 匹配 [...] 格式的数组
+    /\[[\s\S]*\]/,
+  ];
+  
+  for (const pattern of jsonPatterns) {
+    const matches = text.match(new RegExp(pattern.source, 'g'));
+    if (matches) {
+      // 从后往前尝试，因为最后一个可能是最完整的
+      for (let i = matches.length - 1; i >= 0; i--) {
+        const candidate = matches[i];
+        try {
+          return { success: true, data: JSON.parse(candidate) as T };
+        } catch (e) {
+          // 继续尝试下一个
+        }
+      }
+    }
+  }
+
+  // 策略4: 修复常见的 JSON 格式问题
+  let cleanedText = text;
+  
+  // 移除 JSON 前后的文字说明
+  const jsonStart = cleanedText.indexOf('{');
+  const jsonEnd = cleanedText.lastIndexOf('}');
+  if (jsonStart !== -1 && jsonEnd !== -1 && jsonEnd > jsonStart) {
+    cleanedText = cleanedText.substring(jsonStart, jsonEnd + 1);
+  }
+  
+  // 修复尾部逗号问题 (trailing comma)
+  cleanedText = cleanedText.replace(/,(\s*[}\]])/g, '$1');
+  
+  // 修复单引号问题（尝试转换为双引号）
+  // 注意：这只处理简单情况，复杂的嵌套单引号可能仍有问题
+  cleanedText = cleanedText.replace(/:\s*'([^']*)'/g, ': "$1"');
+  
+  // 修复未引用的属性名
+  cleanedText = cleanedText.replace(/(\{|,)\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*:/g, '$1"$2":');
+  
+  try {
+    return { success: true, data: JSON.parse(cleanedText) as T };
+  } catch (e) {
+    // 最终失败
+  }
+
+  // 策略5: 使用正则提取关键字段（最后手段）
+  // 这个策略在 JSON 完全无法解析时，尝试提取关键信息
+  return { 
+    success: false, 
+    data: null, 
+    error: 'Failed to parse JSON after all recovery attempts' 
+  };
+}
+
+/**
+ * 安全解析 AI 响应并返回结果
+ */
+function safeParseAIResponse<T>(
+  text: string, 
+  defaultValue: T,
+  context?: string
+): T {
+  const result = parseJsonRobust<T>(text);
+  
+  if (result.success && result.data !== null) {
+    return result.data;
+  }
+  
+  // 解析失败，记录错误并返回默认值
+  console.warn(`JSON parsing failed${context ? ` in ${context}` : ''}:`, result.error);
+  console.warn('Original response:', text.substring(0, 500));
+  
+  return defaultValue;
+}
 
 export interface AIAnalysisResult {
   mainLanguages: string[];
@@ -59,8 +176,20 @@ Respond with a JSON object in this exact format:
 
   const text = response.choices[0]?.message?.content;
   if (!text) throw new Error("No response from AI");
+  
+  const result = safeParseAIResponse<AIAnalysisResult>(
+    text,
+    {
+      mainLanguages: [],
+      techStackTags: [],
+      potentialEntryFiles: [],
+      summary: 'AI 响应解析失败，请重试'
+    },
+    'analyzeRepoFiles'
+  );
+  
   return {
-    result: JSON.parse(text) as AIAnalysisResult,
+    result,
     rawRequest: requestConfig,
     rawResponse: text
   };
@@ -126,11 +255,28 @@ Respond with a JSON object in this exact format:
 
   const text = response.choices[0]?.message?.content;
   if (!text) throw new Error("No response from AI");
+  
+  const result = safeParseAIResponse<EntryFileAnalysisResult>(
+    text,
+    {
+      isEntryFile: false,
+      reason: 'AI 响应解析失败'
+    },
+    'analyzeEntryFile'
+  );
+  
   return {
-    result: JSON.parse(text) as EntryFileAnalysisResult,
+    result,
     rawRequest: requestConfig,
     rawResponse: text
   };
+}
+
+export interface SubFunctionInfo {
+  name: string;
+  file: string;
+  description: string;
+  drillDown: number;
 }
 
 export interface SubFunctionAnalysisResult {
@@ -138,12 +284,7 @@ export interface SubFunctionAnalysisResult {
     name: string;
     description: string;
   };
-  subFunctions: {
-    name: string;
-    file: string;
-    description: string;
-    drillDown: number;
-  }[];
+  subFunctions: SubFunctionInfo[];
 }
 
 export interface SubFunctionAnalysisResponse {
@@ -222,9 +363,424 @@ Respond with a JSON object in this exact format:
 
   const text = response.choices[0]?.message?.content;
   if (!text) throw new Error("No response from AI");
+  
+  const result = safeParseAIResponse<SubFunctionAnalysisResult>(
+    text,
+    {
+      entryFunction: {
+        name: '',
+        description: 'AI 响应解析失败'
+      },
+      subFunctions: []
+    },
+    'analyzeSubFunctions'
+  );
+  
   return {
-    result: JSON.parse(text) as SubFunctionAnalysisResult,
+    result,
     rawRequest: requestConfig,
     rawResponse: text
   };
+}
+
+// ============ 递归分析相关接口和函数 ============
+
+/**
+ * 递归分析节点 - 表示函数调用链中的一个节点
+ */
+export interface RecursiveAnalysisNode {
+  id: string;
+  functionName: string;
+  filePath: string;
+  description: string;
+  drillDown: number;
+  depth: number;
+  status: 'pending' | 'analyzing' | 'completed' | 'skipped' | 'error';
+  statusReason?: string;
+  children: RecursiveAnalysisNode[];
+}
+
+/**
+ * 函数定位结果
+ */
+export interface FunctionLocationResult {
+  found: boolean;
+  filePath?: string;
+  content?: string;
+  startLine?: number;
+  endLine?: number;
+  method: 'same_file' | 'ai_guess' | 'search' | 'not_found';
+}
+
+/**
+ * 分析一个函数的子函数调用
+ */
+export async function analyzeFunctionCalls(
+  githubUrl: string,
+  summary: string,
+  functionName: string,
+  filePath: string,
+  fileContent: string,
+  allFilePaths: string[]
+): Promise<SubFunctionAnalysisResponse> {
+  const prompt = `Analyze the following function from a GitHub repository to identify the key sub-functions it calls.
+
+Project URL: ${githubUrl}
+Project Summary: ${summary}
+
+Function Name: ${functionName}
+File Path: ${filePath}
+
+Function/Code Content:
+\`\`\`
+${fileContent}
+\`\`\`
+
+All Project File Paths (for guessing where sub-functions are defined):
+\`\`\`
+${allFilePaths.slice(0, 500).join('\n')}
+${allFilePaths.length > 500 ? '... (truncated)' : ''}
+\`\`\`
+
+Tasks:
+1. Identify up to 15 key sub-functions called by this function.
+2. For each sub-function, determine if it's worth further drill-down analysis:
+   - drillDown = 1: Core business logic, worth analyzing deeper
+   - drillDown = 0: Uncertain, may need analysis
+   - drillDown = -1: System/library functions, utility functions, getters/setters, or trivial functions - NOT worth analyzing
+3. Guess which file each sub-function might be defined in.
+4. Provide a brief description of what each function likely does.
+
+IMPORTANT: 
+- Skip system functions (console.log, fetch, setTimeout, etc.)
+- Skip library/framework functions (React.useState, express.Router, etc.)
+- Skip simple utility functions (getters, setters, formatters)
+- Focus on business logic and custom functions
+- Provide all descriptions and text in Simplified Chinese (简体中文).
+
+Respond with a JSON object in this exact format:
+{
+  "entryFunction": {
+    "name": "${functionName}",
+    "description": "description in Simplified Chinese"
+  },
+  "subFunctions": [
+    {
+      "name": "sub-function name",
+      "file": "guessed file path",
+      "description": "description in Simplified Chinese",
+      "drillDown": 1
+    }
+  ]
+}
+`;
+
+  const requestConfig = {
+    model: MODEL,
+    messages: [
+      {
+        role: 'system' as const,
+        content: 'You are a code analysis assistant. Always respond with valid JSON. Provide all text in Simplified Chinese (简体中文). Focus on identifying meaningful business logic functions, not system/library/utility functions.'
+      },
+      {
+        role: 'user' as const,
+        content: prompt
+      }
+    ],
+    response_format: { type: 'json_object' as const }
+  };
+
+  const response = await client.chat.completions.create(requestConfig);
+
+  const text = response.choices[0]?.message?.content;
+  if (!text) throw new Error("No response from AI");
+  
+  const result = safeParseAIResponse<SubFunctionAnalysisResult>(
+    text,
+    {
+      entryFunction: {
+        name: functionName,
+        description: 'AI 响应解析失败'
+      },
+      subFunctions: []
+    },
+    'analyzeFunctionCalls'
+  );
+  
+  return {
+    result,
+    rawRequest: requestConfig,
+    rawResponse: text
+  };
+}
+
+/**
+ * 使用 AI 猜测函数可能存在的文件
+ */
+export async function guessFunctionFile(
+  functionName: string,
+  allFilePaths: string[],
+  mainLanguages: string[]
+): Promise<string | null> {
+  const prompt = `Given a function named "${functionName}" in a project with the following main languages: ${mainLanguages.join(', ')}
+
+And the following project file paths:
+\`\`\`
+${allFilePaths.slice(0, 300).join('\n')}
+\`\`\`
+
+Which file is most likely to contain the definition of this function?
+Consider:
+1. File naming conventions (e.g., functionName.ts, functionName.tsx, function_name.py)
+2. Directory structure (e.g., src/utils, src/services, src/components)
+3. Common patterns in ${mainLanguages.join(' and ')} projects
+
+Respond with a JSON object:
+{
+  "filePath": "path/to/most/likely/file" or null if unsure,
+  "confidence": 0.0 to 1.0,
+  "reasoning": "brief explanation in Simplified Chinese"
+}
+`;
+
+  const requestConfig = {
+    model: MODEL,
+    messages: [
+      {
+        role: 'system' as const,
+        content: 'You are a code analysis assistant. Always respond with valid JSON. Provide reasoning in Simplified Chinese (简体中文).'
+      },
+      {
+        role: 'user' as const,
+        content: prompt
+      }
+    ],
+    response_format: { type: 'json_object' as const }
+  };
+
+  try {
+    const response = await client.chat.completions.create(requestConfig);
+    const text = response.choices[0]?.message?.content;
+    if (!text) return null;
+    
+    const parseResult = parseJsonRobust<{ filePath: string | null; confidence: number }>(text);
+    if (parseResult.success && parseResult.data) {
+      const result = parseResult.data;
+      if (result.filePath && result.confidence > 0.3) {
+        return result.filePath;
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 生成函数定义的正则表达式模式
+ */
+export function generateFunctionPatterns(functionName: string, language: string): RegExp[] {
+  const patterns: RegExp[] = [];
+  const escapedName = functionName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  
+  switch (language.toLowerCase()) {
+    case 'typescript':
+    case 'javascript':
+    case 'tsx':
+    case 'jsx':
+      // 箭头函数: const funcName = 
+      patterns.push(new RegExp(`(?:const|let|var)\\s+${escapedName}\\s*=\\s*(?:async\\s*)?(?:\\([^)]*\\)|[a-zA-Z_$][\\w$]*)\\s*=>`, 'm'));
+      // 函数声明: function funcName
+      patterns.push(new RegExp(`(?:async\\s+)?function\\s+${escapedName}\\s*\\([^)]*\\)`, 'm'));
+      // 方法定义: funcName(
+      patterns.push(new RegExp(`(?:^|[^.])${escapedName}\\s*\\([^)]*\\)\\s*{`, 'm'));
+      // 导出函数: export function funcName
+      patterns.push(new RegExp(`export\\s+(?:async\\s+)?function\\s+${escapedName}`, 'm'));
+      // 导出常量: export const funcName
+      patterns.push(new RegExp(`export\\s+(?:const|let|var)\\s+${escapedName}\\s*=`, 'm'));
+      break;
+      
+    case 'python':
+      // def funcName(
+      patterns.push(new RegExp(`def\\s+${escapedName}\\s*\\([^)]*\\)`, 'm'));
+      // async def funcName(
+      patterns.push(new RegExp(`async\\s+def\\s+${escapedName}\\s*\\([^)]*\\)`, 'm'));
+      break;
+      
+    case 'go':
+      // func funcName(
+      patterns.push(new RegExp(`func\\s+(?:\\([^)]+\\)\\s*)?${escapedName}\\s*\\(`, 'm'));
+      break;
+      
+    case 'java':
+    case 'kotlin':
+      // public void funcName( or private static void funcName(
+      patterns.push(new RegExp(`(?:public|private|protected)?\\s*(?:static\\s+)?(?:[a-zA-Z<>]+\\s+)?${escapedName}\\s*\\([^)]*\\)`, 'm'));
+      break;
+      
+    case 'rust':
+      // fn funcName(
+      patterns.push(new RegExp(`(?:pub\\s+)?fn\\s+${escapedName}\\s*[<(]`, 'm'));
+      break;
+      
+    case 'php':
+      // function funcName(
+      patterns.push(new RegExp(`(?:public|private|protected)?\\s*function\\s+${escapedName}\\s*\\(`, 'm'));
+      break;
+      
+    default:
+      // 通用模式
+      patterns.push(new RegExp(`(?:function|def|fn|func)\\s+${escapedName}\\s*[\\(\\{]`, 'm'));
+      patterns.push(new RegExp(`${escapedName}\\s*\\([^)]*\\)\\s*{`, 'm'));
+  }
+  
+  return patterns;
+}
+
+/**
+ * 在文件内容中搜索函数定义
+ */
+export function findFunctionInContent(
+  content: string,
+  functionName: string,
+  language: string
+): { startLine: number; endLine: number; content: string } | null {
+  const patterns = generateFunctionPatterns(functionName, language);
+  const lines = content.split('\n');
+  
+  for (const pattern of patterns) {
+    const match = content.match(pattern);
+    if (match && match.index !== undefined) {
+      // 找到匹配，计算行号
+      const beforeMatch = content.substring(0, match.index);
+      const startLine = beforeMatch.split('\n').length;
+      
+      // 尝试找到函数结束位置（简单的括号匹配）
+      let braceCount = 0;
+      let endLine = startLine;
+      let foundStart = false;
+      
+      for (let i = startLine - 1; i < lines.length; i++) {
+        const line = lines[i];
+        for (const char of line) {
+          if (char === '{') {
+            braceCount++;
+            foundStart = true;
+          } else if (char === '}') {
+            braceCount--;
+            if (foundStart && braceCount === 0) {
+              endLine = i + 1;
+              break;
+            }
+          }
+        }
+        if (foundStart && braceCount === 0) break;
+      }
+      
+      // 提取函数内容
+      const functionContent = lines.slice(startLine - 1, endLine).join('\n');
+      
+      // 如果函数内容太长，截取合理长度
+      const maxLines = 500;
+      const finalContent = functionContent.split('\n').slice(0, maxLines).join('\n');
+      
+      return {
+        startLine,
+        endLine,
+        content: finalContent
+      };
+    }
+  }
+  
+  return null;
+}
+
+/**
+ * 系统函数和库函数黑名单
+ */
+const SYSTEM_FUNCTION_PATTERNS = [
+  // JavaScript/TypeScript
+  /^console\./,
+  /^Math\./,
+  /^JSON\./,
+  /^Object\./,
+  /^Array\./,
+  /^String\./,
+  /^Number\./,
+  /^Date\./,
+  /^Promise\./,
+  /^fetch$/,
+  /^setTimeout$/,
+  /^setInterval$/,
+  /^clearTimeout$/,
+  /^clearInterval$/,
+  /^parseInt$/,
+  /^parseFloat$/,
+  /^isNaN$/,
+  /^isFinite$/,
+  /^encodeURI/,
+  /^decodeURI/,
+  
+  // React
+  /^React\./,
+  /^useState$/,
+  /^useEffect$/,
+  /^useCallback$/,
+  /^useMemo$/,
+  /^useRef$/,
+  /^useContext$/,
+  /^useReducer$/,
+  
+  // Common utilities
+  /^log$/,
+  /^debug$/,
+  /^info$/,
+  /^warn$/,
+  /^error$/,
+  /^trace$/,
+  
+  // Python
+  /^print$/,
+  /^len$/,
+  /^range$/,
+  /^str$/,
+  /^int$/,
+  /^float$/,
+  /^list$/,
+  /^dict$/,
+  /^set$/,
+  /^tuple$/,
+  /^open$/,
+  /^input$/,
+  
+  // Go
+  /^fmt\./,
+  /^os\./,
+  /^io\./,
+  /^strings\./,
+  /^strconv\./,
+];
+
+/**
+ * 检查是否为系统函数或库函数
+ */
+export function isSystemFunction(functionName: string): boolean {
+  return SYSTEM_FUNCTION_PATTERNS.some(pattern => pattern.test(functionName));
+}
+
+/**
+ * 获取最大递归深度
+ */
+export function getMaxRecursionDepth(): number {
+  return MAX_RECURSION_DEPTH;
+}
+
+/**
+ * 递归分析配置
+ */
+export interface RecursiveAnalysisConfig {
+  maxDepth: number;
+  onProgress?: (node: RecursiveAnalysisNode, action: string) => void;
+  fetchFileContent: (filePath: string) => Promise<string>;
+  searchInRepo?: (pattern: string) => Promise<string[]>;
 }
