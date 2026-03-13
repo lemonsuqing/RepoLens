@@ -1,0 +1,5 @@
+{
+  "name": "RepoLens",
+  "description": "A GitHub project code analysis and visualization tool.",
+  "requestFramePermissions": []
+}
