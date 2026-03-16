@@ -784,3 +784,178 @@ export interface RecursiveAnalysisConfig {
   fetchFileContent: (filePath: string) => Promise<string>;
   searchInRepo?: (pattern: string) => Promise<string[]>;
 }
+
+
+// ============ 模块划分分析相关接口和函数 ============
+
+/**
+ * 功能模块定义
+ */
+export interface FunctionModule {
+  id: string;              // 模块唯一标识
+  name: string;            // 模块名称
+  description: string;     // 模块描述
+  color: string;           // 模块颜色（Tailwind 类名）
+  functionIds: string[];   // 属于该模块的函数节点ID列表
+}
+
+/**
+ * 模块划分分析结果
+ */
+export interface ModuleAnalysisResult {
+  modules: FunctionModule[];
+  functionModuleMap: Record<string, string>; // 函数ID -> 模块ID 的映射
+}
+
+/**
+ * 模块划分分析响应
+ */
+export interface ModuleAnalysisResponse {
+  result: ModuleAnalysisResult;
+  rawRequest: any;
+  rawResponse: string;
+}
+
+/**
+ * 预定义的模块颜色
+ */
+export const MODULE_COLORS = [
+  { name: 'blue', bg: 'bg-blue-500/20', border: 'border-blue-500', text: 'text-blue-400', solid: '#3b82f6' },
+  { name: 'emerald', bg: 'bg-emerald-500/20', border: 'border-emerald-500', text: 'text-emerald-400', solid: '#10b981' },
+  { name: 'purple', bg: 'bg-purple-500/20', border: 'border-purple-500', text: 'text-purple-400', solid: '#a855f7' },
+  { name: 'amber', bg: 'bg-amber-500/20', border: 'border-amber-500', text: 'text-amber-400', solid: '#f59e0b' },
+  { name: 'rose', bg: 'bg-rose-500/20', border: 'border-rose-500', text: 'text-rose-400', solid: '#f43f5e' },
+  { name: 'cyan', bg: 'bg-cyan-500/20', border: 'border-cyan-500', text: 'text-cyan-400', solid: '#06b6d4' },
+  { name: 'orange', bg: 'bg-orange-500/20', border: 'border-orange-500', text: 'text-orange-400', solid: '#f97316' },
+  { name: 'violet', bg: 'bg-violet-500/20', border: 'border-violet-500', text: 'text-violet-400', solid: '#8b5cf6' },
+  { name: 'teal', bg: 'bg-teal-500/20', border: 'border-teal-500', text: 'text-teal-400', solid: '#14b8a6' },
+  { name: 'pink', bg: 'bg-pink-500/20', border: 'border-pink-500', text: 'text-pink-400', solid: '#ec4899' },
+];
+
+/**
+ * 从递归分析节点树中提取所有函数信息
+ */
+export function extractFunctionsFromTree(node: RecursiveAnalysisNode): {
+  id: string;
+  name: string;
+  description: string;
+  filePath: string;
+}[] {
+  const functions: { id: string; name: string; description: string; filePath: string }[] = [];
+  
+  function traverse(n: RecursiveAnalysisNode) {
+    if (n.status === 'completed') {
+      functions.push({
+        id: n.id,
+        name: n.functionName,
+        description: n.description,
+        filePath: n.filePath,
+      });
+    }
+    for (const child of n.children) {
+      traverse(child);
+    }
+  }
+  
+  traverse(node);
+  return functions;
+}
+
+/**
+ * 分析函数节点并划分功能模块
+ */
+export async function analyzeFunctionModules(
+  githubUrl: string,
+  projectSummary: string,
+  mainLanguages: string[],
+  techStackTags: string[],
+  functions: { id: string; name: string; description: string; filePath: string }[]
+): Promise<ModuleAnalysisResponse> {
+  const prompt = `Based on the following project information and function list, categorize the functions into logical functional modules (maximum 10 modules).
+
+Project URL: ${githubUrl}
+Project Summary: ${projectSummary}
+Main Languages: ${mainLanguages.join(', ')}
+Tech Stack: ${techStackTags.join(', ')}
+
+Functions to categorize:
+${functions.map((f, i) => `${i + 1}. [ID: ${f.id}] ${f.name} - ${f.description} (${f.filePath})`).join('\n')}
+
+Tasks:
+1. Analyze the functions and identify logical groupings based on their functionality
+2. Create functional modules (maximum 10, aim for 3-7 for best results)
+3. Each module should represent a distinct feature or concern
+4. Assign each function to exactly one module
+5. Provide clear module names and descriptions in Simplified Chinese
+
+IMPORTANT: Provide all text in Simplified Chinese (简体中文).
+
+Respond with a JSON object in this exact format:
+{
+  "modules": [
+    {
+      "name": "模块名称",
+      "description": "模块功能描述",
+      "functionIds": ["function-id-1", "function-id-2"]
+    }
+  ]
+}
+
+Note: 
+- Use the exact function IDs provided above (e.g., "${functions[0]?.id || 'example-id'}")
+- Every function should be assigned to exactly one module
+- Module names should be concise (2-4 Chinese characters)
+`;
+
+  const requestConfig = {
+    model: MODEL,
+    messages: [
+      {
+        role: 'system' as const,
+        content: 'You are a software architecture analyst. Always respond with valid JSON. Provide all text in Simplified Chinese (简体中文). Group functions logically based on their purpose and relationships.'
+      },
+      {
+        role: 'user' as const,
+        content: prompt
+      }
+    ],
+    response_format: { type: 'json_object' as const }
+  };
+
+  const response = await client.chat.completions.create(requestConfig);
+
+  const text = response.choices[0]?.message?.content;
+  if (!text) throw new Error("No response from AI");
+  
+  const parsedResult = safeParseAIResponse<{ modules: { name: string; description: string; functionIds: string[] }[] }>(
+    text,
+    { modules: [] },
+    'analyzeFunctionModules'
+  );
+  
+  // 添加颜色和ID
+  const modules: FunctionModule[] = parsedResult.modules.map((m, index) => ({
+    id: `module-${index}`,
+    name: m.name,
+    description: m.description,
+    color: MODULE_COLORS[index % MODULE_COLORS.length].name,
+    functionIds: m.functionIds,
+  }));
+  
+  // 构建函数到模块的映射
+  const functionModuleMap: Record<string, string> = {};
+  for (const module of modules) {
+    for (const funcId of module.functionIds) {
+      functionModuleMap[funcId] = module.id;
+    }
+  }
+  
+  return {
+    result: {
+      modules,
+      functionModuleMap,
+    },
+    rawRequest: requestConfig,
+    rawResponse: text,
+  };
+}

@@ -1,5 +1,5 @@
 import { FileNode } from './github';
-import { AIAnalysisResult, RecursiveAnalysisNode } from './ai';
+import { AIAnalysisResult, RecursiveAnalysisNode, FunctionModule } from './ai';
 import { LogEntry } from '../components/ActivityLog';
 
 /**
@@ -28,6 +28,10 @@ export interface ProjectRecord {
   
   // 函数调用链
   callChainTree: RecursiveAnalysisNode | null;
+  
+  // 功能模块划分
+  modules: FunctionModule[];              // 功能模块列表
+  functionModuleMap: Record<string, string>; // 函数ID -> 模块ID 映射
   
   // 工作日志
   logs: LogEntry[];
@@ -171,6 +175,8 @@ export function generateMarkdownReport(data: {
   confirmedEntryFile: { path: string; reason: string } | null;
   filePaths: string[];
   callChainTree: RecursiveAnalysisNode | null;
+  modules: FunctionModule[];
+  functionModuleMap: Record<string, string>;
   logs: LogEntry[];
 }): string {
   const lines: string[] = [];
@@ -220,6 +226,23 @@ export function generateMarkdownReport(data: {
   }
   lines.push('');
   
+  // 功能模块
+  lines.push('## 功能模块');
+  lines.push('');
+  if (data.modules.length > 0) {
+    for (const module of data.modules) {
+      lines.push(`### ${module.name}`);
+      lines.push('');
+      lines.push(module.description);
+      lines.push('');
+      lines.push(`包含 ${module.functionIds.length} 个函数`);
+      lines.push('');
+    }
+  } else {
+    lines.push('暂无模块信息');
+  }
+  lines.push('');
+  
   // 文件列表
   lines.push('## 文件列表');
   lines.push('');
@@ -242,7 +265,7 @@ export function generateMarkdownReport(data: {
   lines.push('');
   if (data.callChainTree) {
     lines.push('```');
-    lines.push(renderCallChainTree(data.callChainTree, 0));
+    lines.push(renderCallChainTree(data.callChainTree, 0, data.functionModuleMap, data.modules));
     lines.push('```');
   } else {
     lines.push('未进行函数调用链分析');
@@ -280,7 +303,12 @@ export function generateMarkdownReport(data: {
 /**
  * 渲染调用链树为文本
  */
-function renderCallChainTree(node: RecursiveAnalysisNode, indent: number): string {
+function renderCallChainTree(
+  node: RecursiveAnalysisNode, 
+  indent: number,
+  functionModuleMap?: Record<string, string>,
+  modules?: FunctionModule[]
+): string {
   const prefix = '  '.repeat(indent);
   const statusIcon = {
     completed: '✓',
@@ -298,10 +326,21 @@ function renderCallChainTree(node: RecursiveAnalysisNode, indent: number): strin
     line += ` [${node.statusReason}]`;
   }
   
+  // 添加模块信息
+  if (functionModuleMap && modules) {
+    const moduleId = functionModuleMap[node.id];
+    if (moduleId) {
+      const module = modules.find(m => m.id === moduleId);
+      if (module) {
+        line += ` [${module.name}]`;
+      }
+    }
+  }
+  
   const lines = [line];
   
   for (const child of node.children) {
-    lines.push(renderCallChainTree(child, indent + 1));
+    lines.push(renderCallChainTree(child, indent + 1, functionModuleMap, modules));
   }
   
   return lines.join('\n');

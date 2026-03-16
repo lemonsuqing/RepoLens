@@ -1,10 +1,21 @@
 import React, { useEffect, useState, useRef, useCallback } from 'react';
 import { useSearchParams, useNavigate } from 'react-router-dom';
-import { ArrowLeft, Search, Github, AlertCircle, Loader2, Sparkles, Code2, Layers, FileCode2, CheckCircle, LayoutPanelLeft, Code, GitMerge, BarChart3, Save, History, Trash2 } from 'lucide-react';
+import { ArrowLeft, Search, Github, AlertCircle, Loader2, Sparkles, Code2, Layers, FileCode2, CheckCircle, LayoutPanelLeft, Code, GitMerge, BarChart3, Save, History, Trash2, Package } from 'lucide-react';
 import { parseGithubUrl, fetchRepoTree, fetchFileContent, FileNode } from '../lib/github';
 import { FileTree } from '../components/FileTree';
 import { CodeViewer } from '../components/CodeViewer';
-import { analyzeRepoFiles, analyzeEntryFile, analyzeSubFunctions, AIAnalysisResult, RecursiveAnalysisNode, getMaxRecursionDepth } from '../lib/ai';
+import { 
+  analyzeRepoFiles, 
+  analyzeEntryFile, 
+  analyzeSubFunctions, 
+  analyzeFunctionModules,
+  extractFunctionsFromTree,
+  AIAnalysisResult, 
+  RecursiveAnalysisNode, 
+  FunctionModule,
+  MODULE_COLORS,
+  getMaxRecursionDepth 
+} from '../lib/ai';
 import { recursiveAnalyze, getAnalysisStats, RecursiveAnalysisConfig } from '../lib/recursiveAnalyzer';
 import { ActivityLog, LogEntry } from '../components/ActivityLog';
 import { Panorama } from '../components/Panorama';
@@ -16,6 +27,20 @@ import {
   generateMarkdownReport,
   ProjectRecord 
 } from '../lib/storage';
+
+// 工作流状态
+type WorkflowStatus = 'idle' | 'loading_tree' | 'analyzing_structure' | 'verifying_entry' | 'analyzing_functions' | 'analyzing_modules' | 'completed' | 'error';
+
+const WORKFLOW_STATUS_LABELS: Record<WorkflowStatus, string> = {
+  idle: '等待开始',
+  loading_tree: '正在获取仓库文件树',
+  analyzing_structure: '正在分析项目结构',
+  verifying_entry: '正在验证入口文件',
+  analyzing_functions: '正在分析函数调用链',
+  analyzing_modules: '正在划分功能模块',
+  completed: '分析完成',
+  error: '分析出错',
+};
 
 export const Analysis: React.FC = () => {
   const [searchParams] = useSearchParams();
@@ -42,6 +67,15 @@ export const Analysis: React.FC = () => {
   const [subFunctionAnalysis, setSubFunctionAnalysis] = useState<RecursiveAnalysisNode | null>(null);
   const [isAnalyzingSubFunctions, setIsAnalyzingSubFunctions] = useState(false);
   const [analysisProgress, setAnalysisProgress] = useState<{current: string, count: number} | null>(null);
+
+  // 模块分析状态
+  const [modules, setModules] = useState<FunctionModule[]>([]);
+  const [functionModuleMap, setFunctionModuleMap] = useState<Record<string, string>>({});
+  const [isAnalyzingModules, setIsAnalyzingModules] = useState(false);
+  const [selectedModuleId, setSelectedModuleId] = useState<string | null>(null);
+  
+  // 工作流状态
+  const [workflowStatus, setWorkflowStatus] = useState<WorkflowStatus>('idle');
 
   const [showFileTree, setShowFileTree] = useState(true);
   const [showCodeViewer, setShowCodeViewer] = useState(true);
@@ -71,6 +105,8 @@ export const Analysis: React.FC = () => {
       confirmedEntryFile,
       filePaths: allFilePathsRef.current,
       callChainTree: subFunctionAnalysis,
+      modules,
+      functionModuleMap,
       logs,
       markdownReport: generateMarkdownReport({
         githubUrl: inputUrl,
@@ -82,13 +118,15 @@ export const Analysis: React.FC = () => {
         confirmedEntryFile,
         filePaths: allFilePathsRef.current,
         callChainTree: subFunctionAnalysis,
+        modules,
+        functionModuleMap,
         logs,
       }),
     };
     
     saveProject(record);
     addLog('保存记录', '分析结果已保存到本地', null, 'success');
-  }, [aiAnalysis, confirmedEntryFile, subFunctionAnalysis, logs, inputUrl]);
+  }, [aiAnalysis, confirmedEntryFile, subFunctionAnalysis, modules, functionModuleMap, logs, inputUrl]);
   
   // 从历史记录加载分析结果
   const loadFromHistory = useCallback((record: ProjectRecord) => {
@@ -107,9 +145,21 @@ export const Analysis: React.FC = () => {
     setLogs(record.logs);
     allFilePathsRef.current = record.filePaths;
     
+    // 恢复模块信息
+    if (record.modules) {
+      setModules(record.modules);
+    }
+    if (record.functionModuleMap) {
+      setFunctionModuleMap(record.functionModuleMap);
+    }
+    
+    // 设置工作流状态为完成
+    setWorkflowStatus('completed');
+    
     addLog('历史加载', '已从本地记录加载分析结果', { 
       analyzedAt: record.analyzedAt,
       languages: record.mainLanguages,
+      modulesCount: record.modules?.length || 0,
     }, 'success');
     
     setIsLoadingFromHistory(false);
@@ -445,6 +495,45 @@ export const Analysis: React.FC = () => {
         最大深度: stats.maxDepthReached,
       }, 'success');
       
+      // 开始模块分析
+      setWorkflowStatus('analyzing_modules');
+      setIsAnalyzingModules(true);
+      addLog('模块划分', '开始分析功能模块划分...', null, 'info');
+      
+      let currentModules: FunctionModule[] = [];
+      let currentFunctionModuleMap: Record<string, string> = {};
+      
+      try {
+        const functions = extractFunctionsFromTree(rootNode);
+        
+        if (functions.length > 0) {
+          const moduleResult = await analyzeFunctionModules(
+            inputUrl,
+            analysisResult.summary,
+            analysisResult.mainLanguages,
+            analysisResult.techStackTags,
+            functions
+          );
+          
+          currentModules = moduleResult.result.modules;
+          currentFunctionModuleMap = moduleResult.result.functionModuleMap;
+          
+          setModules(currentModules);
+          setFunctionModuleMap(currentFunctionModuleMap);
+          
+          addLog('模块划分', `功能模块划分完成`, {
+            模块数量: currentModules.length,
+            模块列表: currentModules.map(m => m.name),
+          }, 'success');
+        } else {
+          addLog('模块划分', '没有足够的函数进行模块划分', null, 'info');
+        }
+      } catch (err: any) {
+        addLog('模块划分', '模块划分失败', { error: err.message }, 'error');
+      } finally {
+        setIsAnalyzingModules(false);
+      }
+      
       // 保存分析结果到本地
       if (analysisResult && repoInfoRef.current) {
         try {
@@ -458,6 +547,8 @@ export const Analysis: React.FC = () => {
             confirmedEntryFile,
             filePaths: allFilePathsRef.current,
             callChainTree: rootNode,
+            modules: currentModules,
+            functionModuleMap: currentFunctionModuleMap,
             logs,
             markdownReport: generateMarkdownReport({
               githubUrl: inputUrl,
@@ -469,6 +560,8 @@ export const Analysis: React.FC = () => {
               confirmedEntryFile,
               filePaths: allFilePathsRef.current,
               callChainTree: rootNode,
+              modules: currentModules,
+              functionModuleMap: currentFunctionModuleMap,
               logs,
             }),
           };
@@ -478,9 +571,13 @@ export const Analysis: React.FC = () => {
           addLog('保存记录', '保存失败', { error: e.message }, 'error');
         }
       }
+      
+      // 设置工作流状态为完成
+      setWorkflowStatus('completed');
 
     } catch (err: any) {
       addLog('递归分析', `递归分析失败`, { error: err.message }, 'error');
+      setWorkflowStatus('error');
     } finally {
       setIsAnalyzingSubFunctions(false);
       setAnalysisProgress(null);
@@ -747,7 +844,9 @@ export const Analysis: React.FC = () => {
       go: 'go',
       java: 'java',
       c: 'c',
+      h: 'c',
       cpp: 'cpp',
+      hpp: 'cpp',
       rs: 'rust',
       sh: 'bash',
       yml: 'yaml',
@@ -840,9 +939,124 @@ export const Analysis: React.FC = () => {
           </form>
 
           <ActivityLog logs={logs} />
+          
+          {/* Workflow Status */}
+          {(workflowStatus !== 'idle' || isAnalyzingModules) && (
+            <div className="mt-4 p-3 bg-zinc-900/50 border border-zinc-800/50 rounded-lg">
+              <div className="flex items-center justify-between mb-2">
+                <span className="text-xs font-medium text-zinc-400 uppercase tracking-wider">工作流状态</span>
+                <span className={`text-xs font-medium px-2 py-0.5 rounded-full ${
+                  workflowStatus === 'completed' ? 'bg-emerald-500/10 text-emerald-400' :
+                  workflowStatus === 'error' ? 'bg-red-500/10 text-red-400' :
+                  'bg-blue-500/10 text-blue-400'
+                }`}>
+                  {isAnalyzingModules ? '正在划分模块' : WORKFLOW_STATUS_LABELS[workflowStatus]}
+                </span>
+              </div>
+              
+              {/* Progress indicator */}
+              {workflowStatus !== 'completed' && workflowStatus !== 'error' && (
+                <div className="flex items-center space-x-2 text-xs text-zinc-500">
+                  <Loader2 size={12} className="animate-spin" />
+                  <span>处理中...</span>
+                </div>
+              )}
+              
+              {/* Workflow steps */}
+              <div className="mt-2 flex flex-wrap gap-1">
+                {['loading_tree', 'analyzing_structure', 'verifying_entry', 'analyzing_functions', 'analyzing_modules'].map((step, index) => {
+                  const stepLabels: Record<string, string> = {
+                    loading_tree: '文件树',
+                    analyzing_structure: '结构分析',
+                    verifying_entry: '入口验证',
+                    analyzing_functions: '函数分析',
+                    analyzing_modules: '模块划分',
+                  };
+                  const isActive = workflowStatus === step;
+                  const isCompleted = [
+                    'loading_tree', 'analyzing_structure', 'verifying_entry', 'analyzing_functions', 'analyzing_modules'
+                  ].indexOf(step) < [
+                    'loading_tree', 'analyzing_structure', 'verifying_entry', 'analyzing_functions', 'analyzing_modules'
+                  ].indexOf(workflowStatus);
+                  
+                  return (
+                    <span
+                      key={step}
+                      className={`text-[10px] px-1.5 py-0.5 rounded ${
+                        isCompleted ? 'bg-emerald-500/10 text-emerald-400' :
+                        isActive ? 'bg-blue-500/10 text-blue-400' :
+                        'bg-zinc-800 text-zinc-500'
+                      }`}
+                    >
+                      {stepLabels[step]}
+                    </span>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+          
+          {/* Module List */}
+          {modules.length > 0 && (
+            <div className="mt-4 border-t border-zinc-800/50 pt-4">
+              <div className="flex items-center space-x-2 mb-3 text-zinc-300">
+                <Package size={16} className="text-cyan-400" />
+                <h2 className="font-semibold text-sm uppercase tracking-wider">功能模块</h2>
+                <span className="text-xs text-zinc-500">({modules.length})</span>
+              </div>
+              
+              <div className="space-y-2">
+                {/* All modules button */}
+                <button
+                  onClick={() => setSelectedModuleId(null)}
+                  className={`w-full text-left p-2 rounded-lg transition-colors text-sm ${
+                    selectedModuleId === null 
+                      ? 'bg-zinc-800 border border-zinc-700' 
+                      : 'hover:bg-zinc-900/50 border border-transparent'
+                  }`}
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="text-zinc-300">全部模块</span>
+                    <span className="text-xs text-zinc-500">
+                      {modules.reduce((sum, m) => sum + m.functionIds.length, 0)} 个函数
+                    </span>
+                  </div>
+                </button>
+                
+                {/* Individual modules */}
+                {modules.map((module) => {
+                  const colorInfo = MODULE_COLORS.find(c => c.name === module.color) || MODULE_COLORS[0];
+                  const isSelected = selectedModuleId === module.id;
+                  
+                  return (
+                    <button
+                      key={module.id}
+                      onClick={() => setSelectedModuleId(isSelected ? null : module.id)}
+                      className={`w-full text-left p-2 rounded-lg transition-colors text-sm ${
+                        isSelected 
+                          ? 'bg-zinc-800 border border-zinc-700' 
+                          : 'hover:bg-zinc-900/50 border border-transparent'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between">
+                        <div className="flex items-center space-x-2">
+                          <span className={`w-3 h-3 rounded ${colorInfo.bg} ${colorInfo.border} border`}></span>
+                          <span className="text-zinc-200">{module.name}</span>
+                        </div>
+                        <span className={`text-xs ${colorInfo.text}`}>
+                          {module.functionIds.length} 个函数
+                        </span>
+                      </div>
+                      <p className="text-xs text-zinc-500 mt-1 line-clamp-1">{module.description}</p>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           {/* AI Analysis Section */}
-          <div className="flex-1 flex flex-col overflow-y-auto mt-4 border-t border-zinc-800/50 pt-4">
+          <div className="mt-4 border-t border-zinc-800/50 pt-4">
             <div className="flex items-center space-x-2 mb-4 text-zinc-300">
               <Sparkles size={18} className="text-purple-400" />
               <h2 className="font-semibold text-sm uppercase tracking-wider">AI 洞察</h2>
@@ -851,7 +1065,7 @@ export const Analysis: React.FC = () => {
             {isAnalyzing ? (
               <div className="flex flex-col items-center justify-center py-8 text-zinc-500">
                 <Loader2 size={24} className="animate-spin mb-3 text-purple-500" />
-                <span className="text-sm text-center">正在分析仓库结构...<br/>这可能需要几秒钟时间。</span>
+                <span className="text-sm text-center">正在分析仓库结构...<br/>这可能需要较长时间。</span>
               </div>
             ) : aiError ? (
               <div className="bg-red-500/10 text-red-400 p-3 rounded-lg text-sm border border-red-500/20 flex items-start">
@@ -967,7 +1181,7 @@ export const Analysis: React.FC = () => {
                 )}
               </div>
             ) : (
-              <div className="flex-1 border border-dashed border-zinc-800 rounded-xl p-4 flex flex-col items-center justify-center text-zinc-500 text-sm text-center">
+              <div className="border border-dashed border-zinc-800 rounded-xl p-4 flex flex-col items-center justify-center text-zinc-500 text-sm text-center">
                 <div className="w-12 h-12 bg-zinc-800/50 rounded-full flex items-center justify-center mb-3">
                   <Sparkles size={20} className="text-zinc-400" />
                 </div>
@@ -1045,7 +1259,13 @@ export const Analysis: React.FC = () => {
               )}
             </div>
             <div className="pt-10 h-full">
-              <Panorama data={subFunctionAnalysis} entryFilePath={confirmedEntryFile?.path || ''} />
+              <Panorama 
+                data={subFunctionAnalysis} 
+                entryFilePath={confirmedEntryFile?.path || ''} 
+                modules={modules}
+                functionModuleMap={functionModuleMap}
+                selectedModuleId={selectedModuleId}
+              />
             </div>
           </div>
         )}

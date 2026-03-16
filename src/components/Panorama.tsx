@@ -12,7 +12,7 @@ import {
   Node
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
-import { RecursiveAnalysisNode } from '../lib/ai';
+import { RecursiveAnalysisNode, FunctionModule, MODULE_COLORS } from '../lib/ai';
 
 // Custom Node Component
 const FunctionNode = ({ data }: NodeProps) => {
@@ -35,24 +35,56 @@ const FunctionNode = ({ data }: NodeProps) => {
   const status = (data.status as string) || 'completed';
   const depth = (data.depth as number) || 0;
   const statusReason = data.statusReason as string | undefined;
+  const moduleColor = data.moduleColor as string | undefined;
+  const isHighlighted = data.isHighlighted as boolean;
+  const isDimmed = data.isDimmed as boolean;
+  
+  // 获取模块颜色信息
+  const colorInfo = MODULE_COLORS.find(c => c.name === moduleColor) || MODULE_COLORS[0];
+  
+  // 根据高亮状态调整样式
+  const opacity = isDimmed ? 'opacity-30' : 'opacity-100';
+  const highlightRing = isHighlighted && !isDimmed ? 'ring-2 ring-offset-2 ring-offset-zinc-50' : '';
   
   return (
-    <div className={`bg-white text-zinc-900 rounded-xl border-2 shadow-sm w-64 overflow-hidden font-sans ${statusColors[status as keyof typeof statusColors] || statusColors.completed}`}>
+    <div className={`bg-white text-zinc-900 rounded-xl border-2 shadow-sm w-64 overflow-hidden font-sans ${statusColors[status as keyof typeof statusColors] || statusColors.completed} ${opacity} ${highlightRing} transition-all duration-200`}>
       <Handle type="target" position={Position.Left} id="left" className="w-2 h-2 bg-zinc-800 !-ml-1" />
       
-      {/* Header with depth indicator */}
-      <div className={`px-3 py-1.5 border-b-2 border-zinc-800 font-mono text-xs font-semibold truncate flex items-center justify-between ${
-        depth === 0 ? 'bg-purple-100' : depth === 1 ? 'bg-blue-100' : 'bg-zinc-100'
-      }`}>
+      {/* Header with module color */}
+      <div 
+        className="px-3 py-1.5 border-b-2 border-zinc-800 font-mono text-xs font-semibold truncate flex items-center justify-between"
+        style={{ backgroundColor: moduleColor ? `${colorInfo.solid}20` : undefined }}
+      >
         <span className="truncate flex-1">{data.file as string}</span>
         {depth > 0 && (
           <span className="ml-2 text-[10px] text-zinc-500 shrink-0">L{depth}</span>
+        )}
+        {moduleColor && (
+          <span 
+            className="ml-2 w-2 h-2 rounded-full shrink-0" 
+            style={{ backgroundColor: colorInfo.solid }}
+          />
         )}
       </div>
       
       <div className="p-3">
         <div className="font-bold text-sm mb-1 truncate">{data.name as string}</div>
         <div className="text-xs text-zinc-600 line-clamp-2">{data.description as string}</div>
+        
+        {/* Module tag */}
+        {data.moduleName && (
+          <div className="mt-2">
+            <span 
+              className="text-[10px] px-1.5 py-0.5 rounded-full font-medium"
+              style={{ 
+                backgroundColor: `${colorInfo.solid}20`,
+                color: colorInfo.solid 
+              }}
+            >
+              {data.moduleName as string}
+            </span>
+          </div>
+        )}
         
         {/* Status and drillDown info */}
         <div className="mt-2 flex items-center flex-wrap gap-1">
@@ -99,9 +131,18 @@ const nodeTypes = {
 interface PanoramaProps {
   data: RecursiveAnalysisNode | null;
   entryFilePath?: string;
+  modules?: FunctionModule[];
+  functionModuleMap?: Record<string, string>;
+  selectedModuleId?: string | null;
 }
 
-export const Panorama: React.FC<PanoramaProps> = ({ data, entryFilePath }) => {
+export const Panorama: React.FC<PanoramaProps> = ({ 
+  data, 
+  entryFilePath, 
+  modules = [], 
+  functionModuleMap = {},
+  selectedModuleId = null 
+}) => {
   const [nodes, setNodes, onNodesChange] = useNodesState([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState([]);
 
@@ -134,11 +175,20 @@ export const Panorama: React.FC<PanoramaProps> = ({ data, entryFilePath }) => {
     function traverseTree(node: RecursiveAnalysisNode, parentId: string | null, depth: number) {
       const nodeId = node.id;
       
+      // 获取模块信息
+      const moduleId = functionModuleMap[nodeId];
+      const module = modules.find(m => m.id === moduleId);
+      const colorInfo = module ? MODULE_COLORS.find(c => c.name === module.color) || MODULE_COLORS[0] : null;
+      
       // 计算位置
       const x = baseX + depth * xSpacing;
       if (!depthYPos[depth]) depthYPos[depth] = 50;
       const y = depthYPos[depth];
       depthYPos[depth] += ySpacing;
+      
+      // 判断是否高亮/置灰
+      const isHighlighted = selectedModuleId === null || moduleId === selectedModuleId;
+      const isDimmed = selectedModuleId !== null && moduleId !== selectedModuleId;
       
       // 创建节点
       newNodes.push({
@@ -154,6 +204,10 @@ export const Panorama: React.FC<PanoramaProps> = ({ data, entryFilePath }) => {
           status: node.status,
           statusReason: node.statusReason,
           childCount: node.children.length,
+          moduleColor: colorInfo?.name,
+          moduleName: module?.name,
+          isHighlighted,
+          isDimmed,
         },
       });
       
@@ -168,10 +222,13 @@ export const Panorama: React.FC<PanoramaProps> = ({ data, entryFilePath }) => {
           targetHandle: 'left',
           animated: node.status === 'analyzing',
           style: { 
-            stroke: node.status === 'skipped' ? '#d4d4d8' : 
-                    node.status === 'error' ? '#ef4444' : '#52525b', 
-            strokeWidth: 2,
+            stroke: isDimmed ? '#d4d4d8' : 
+                    node.status === 'skipped' ? '#d4d4d8' : 
+                    node.status === 'error' ? '#ef4444' : 
+                    colorInfo ? colorInfo.solid : '#52525b', 
+            strokeWidth: isDimmed ? 1 : 2,
             strokeDasharray: node.status === 'skipped' ? '5 5' : undefined,
+            opacity: isDimmed ? 0.3 : 1,
           },
         });
       }
@@ -184,18 +241,67 @@ export const Panorama: React.FC<PanoramaProps> = ({ data, entryFilePath }) => {
     
     traverseTree(data, null, 0);
 
-    return { flatNodes: newNodes, flatEdges: newEdges };
-  }, [data]);
+    return { flatNodes: newNodes, flatEdges: newNodes };
+  }, [data, modules, functionModuleMap, selectedModuleId]);
+
+  // 重新计算边，因为它们依赖于节点
+  const computedEdges = useMemo(() => {
+    if (!data) return [];
+    
+    const newEdges: Edge[] = [];
+    
+    function traverseTree(node: RecursiveAnalysisNode, parentId: string | null) {
+      const nodeId = node.id;
+      
+      // 获取模块信息
+      const moduleId = functionModuleMap[nodeId];
+      const module = modules.find(m => m.id === moduleId);
+      const colorInfo = module ? MODULE_COLORS.find(c => c.name === module.color) || MODULE_COLORS[0] : null;
+      
+      // 判断是否高亮/置灰
+      const isDimmed = selectedModuleId !== null && moduleId !== selectedModuleId;
+      
+      // 创建边
+      if (parentId) {
+        newEdges.push({
+          id: `e-${parentId}-${nodeId}`,
+          source: parentId,
+          target: nodeId,
+          type: 'step',
+          sourceHandle: 'bottom',
+          targetHandle: 'left',
+          animated: node.status === 'analyzing',
+          style: { 
+            stroke: isDimmed ? '#d4d4d8' : 
+                    node.status === 'skipped' ? '#d4d4d8' : 
+                    node.status === 'error' ? '#ef4444' : 
+                    colorInfo ? colorInfo.solid : '#52525b', 
+            strokeWidth: isDimmed ? 1 : 2,
+            strokeDasharray: node.status === 'skipped' ? '5 5' : undefined,
+            opacity: isDimmed ? 0.3 : 1,
+          },
+        });
+      }
+      
+      // 递归处理子节点
+      for (const child of node.children) {
+        traverseTree(child, nodeId);
+      }
+    }
+    
+    traverseTree(data, null);
+    return newEdges;
+  }, [data, modules, functionModuleMap, selectedModuleId]);
 
   useEffect(() => {
     if (flatNodes.length > 0) {
       setNodes(flatNodes);
-      setEdges(flatEdges);
+      setEdges(computedEdges);
     } else {
       setNodes([]);
       setEdges([]);
     }
-  }, [flatNodes, flatEdges, setNodes, setEdges]);
+  }, [flatNodes, computedEdges, setNodes, setEdges]);
 
   if (!data) {
     return (
