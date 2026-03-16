@@ -1,6 +1,6 @@
 import React, { useEffect, useState, useRef, useCallback } from 'react';
 import { useSearchParams, useNavigate } from 'react-router-dom';
-import { ArrowLeft, Search, Github, AlertCircle, Loader2, Sparkles, Code2, Layers, FileCode2, CheckCircle, LayoutPanelLeft, Code, GitMerge, BarChart3 } from 'lucide-react';
+import { ArrowLeft, Search, Github, AlertCircle, Loader2, Sparkles, Code2, Layers, FileCode2, CheckCircle, LayoutPanelLeft, Code, GitMerge, BarChart3, Save, History, Trash2 } from 'lucide-react';
 import { parseGithubUrl, fetchRepoTree, fetchFileContent, FileNode } from '../lib/github';
 import { FileTree } from '../components/FileTree';
 import { CodeViewer } from '../components/CodeViewer';
@@ -8,6 +8,14 @@ import { analyzeRepoFiles, analyzeEntryFile, analyzeSubFunctions, AIAnalysisResu
 import { recursiveAnalyze, getAnalysisStats, RecursiveAnalysisConfig } from '../lib/recursiveAnalyzer';
 import { ActivityLog, LogEntry } from '../components/ActivityLog';
 import { Panorama } from '../components/Panorama';
+import { 
+  saveProject, 
+  getProjectByUrl, 
+  deleteProject,
+  extractFilePaths,
+  generateMarkdownReport,
+  ProjectRecord 
+} from '../lib/storage';
 
 export const Analysis: React.FC = () => {
   const [searchParams] = useSearchParams();
@@ -41,11 +49,71 @@ export const Analysis: React.FC = () => {
 
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const initializedUrl = useRef<string | null>(null);
+  const [isLoadingFromHistory, setIsLoadingFromHistory] = useState(false);
+  const [historyRecord, setHistoryRecord] = useState<ProjectRecord | null>(null);
   
   // 缓存文件内容
   const fileContentCache = useRef<Map<string, string>>(new Map());
   const allFilePathsRef = useRef<string[]>([]);
   const repoInfoRef = useRef<{owner: string, repo: string} | null>(null);
+  
+  // 保存分析结果到 LocalStorage
+  const saveAnalysisResult = useCallback(() => {
+    if (!repoInfoRef.current || !aiAnalysis) return;
+    
+    const record = {
+      githubUrl: inputUrl,
+      owner: repoInfoRef.current.owner,
+      repo: repoInfoRef.current.repo,
+      summary: aiAnalysis.summary,
+      mainLanguages: aiAnalysis.mainLanguages,
+      techStackTags: aiAnalysis.techStackTags,
+      confirmedEntryFile,
+      filePaths: allFilePathsRef.current,
+      callChainTree: subFunctionAnalysis,
+      logs,
+      markdownReport: generateMarkdownReport({
+        githubUrl: inputUrl,
+        owner: repoInfoRef.current.owner,
+        repo: repoInfoRef.current.repo,
+        summary: aiAnalysis.summary,
+        mainLanguages: aiAnalysis.mainLanguages,
+        techStackTags: aiAnalysis.techStackTags,
+        confirmedEntryFile,
+        filePaths: allFilePathsRef.current,
+        callChainTree: subFunctionAnalysis,
+        logs,
+      }),
+    };
+    
+    saveProject(record);
+    addLog('保存记录', '分析结果已保存到本地', null, 'success');
+  }, [aiAnalysis, confirmedEntryFile, subFunctionAnalysis, logs, inputUrl]);
+  
+  // 从历史记录加载分析结果
+  const loadFromHistory = useCallback((record: ProjectRecord) => {
+    setIsLoadingFromHistory(true);
+    setHistoryRecord(record);
+    
+    // 恢复状态
+    setAiAnalysis({
+      mainLanguages: record.mainLanguages,
+      techStackTags: record.techStackTags,
+      potentialEntryFiles: [],
+      summary: record.summary,
+    });
+    setConfirmedEntryFile(record.confirmedEntryFile);
+    setSubFunctionAnalysis(record.callChainTree);
+    setLogs(record.logs);
+    allFilePathsRef.current = record.filePaths;
+    
+    addLog('历史加载', '已从本地记录加载分析结果', { 
+      analyzedAt: record.analyzedAt,
+      languages: record.mainLanguages,
+    }, 'success');
+    
+    setIsLoadingFromHistory(false);
+  }, []);
 
   const addLog = (title: string, message: string, details?: any, type: LogEntry['type'] = 'info') => {
     setLogs(prev => [...prev, {
@@ -62,9 +130,36 @@ export const Analysis: React.FC = () => {
     if (urlParam && urlParam !== initializedUrl.current) {
       initializedUrl.current = urlParam;
       setInputUrl(urlParam);
+      
+      // 检查是否需要从历史记录加载
+      const loadFromHistoryParam = searchParams.get('fromHistory');
+      if (loadFromHistoryParam === 'true') {
+        const record = getProjectByUrl(urlParam);
+        if (record) {
+          // 先加载文件树
+          const repoInfo = parseGithubUrl(urlParam);
+          if (repoInfo) {
+            repoInfoRef.current = repoInfo;
+            setIsLoadingTree(true);
+            fetchRepoTree(repoInfo.owner, repoInfo.repo)
+              .then(tree => {
+                setNodes(tree);
+                loadFromHistory(record);
+              })
+              .catch(err => {
+                setTreeError(err.message || 'Failed to load repository');
+              })
+              .finally(() => {
+                setIsLoadingTree(false);
+              });
+            return;
+          }
+        }
+      }
+      
       loadRepo(urlParam);
     }
-  }, [urlParam]);
+  }, [urlParam, searchParams]);
 
   const loadRepo = async (url: string) => {
     setTreeError('');
@@ -75,6 +170,7 @@ export const Analysis: React.FC = () => {
     setAiAnalysis(null);
     setConfirmedEntryFile(null);
     setSubFunctionAnalysis(null);
+    setHistoryRecord(null);
     fileContentCache.current.clear();
 
     addLog('GitHub 校验', '正在校验 URL...', { url }, 'info');
@@ -103,18 +199,18 @@ export const Analysis: React.FC = () => {
   };
 
   const analyzeTree = async (tree: FileNode[], repoInfo: any) => {
-    const extractFilePaths = (nodes: FileNode[], paths: string[] = []): string[] => {
+    const extractPathsLocal = (nodes: FileNode[], paths: string[] = []): string[] => {
       for (const node of nodes) {
         if (node.type === 'blob') {
           paths.push(node.path);
         } else if (node.children) {
-          extractFilePaths(node.children, paths);
+          extractPathsLocal(node.children, paths);
         }
       }
       return paths;
     };
 
-    const allPaths = extractFilePaths(tree);
+    const allPaths = extractPathsLocal(tree);
     allFilePathsRef.current = allPaths;
     addLog('文件过滤', '已提取所有文件路径', { totalFiles: allPaths.length }, 'info');
 
@@ -306,20 +402,10 @@ export const Analysis: React.FC = () => {
         children: [],
       };
 
-      // 递归分析每个子函数
+      // 递归分析每个子函数（跳过 drillDown === -1 的函数以节省 token）
       for (const subFn of initialAnalysis.result.subFunctions) {
+        // 跳过无需分析的函数，不添加到结果中
         if (subFn.drillDown === -1) {
-          rootNode.children.push({
-            id: Math.random().toString(36).substring(2, 9),
-            functionName: subFn.name,
-            filePath: subFn.file,
-            description: subFn.description,
-            drillDown: subFn.drillDown,
-            depth: 1,
-            status: 'skipped',
-            statusReason: '标记为无需下钻分析的函数',
-            children: [],
-          });
           continue;
         }
 
@@ -358,6 +444,40 @@ export const Analysis: React.FC = () => {
         错误: stats.errorNodes,
         最大深度: stats.maxDepthReached,
       }, 'success');
+      
+      // 保存分析结果到本地
+      if (analysisResult && repoInfoRef.current) {
+        try {
+          const record = {
+            githubUrl: inputUrl,
+            owner: repoInfoRef.current.owner,
+            repo: repoInfoRef.current.repo,
+            summary: analysisResult.summary,
+            mainLanguages: analysisResult.mainLanguages,
+            techStackTags: analysisResult.techStackTags,
+            confirmedEntryFile,
+            filePaths: allFilePathsRef.current,
+            callChainTree: rootNode,
+            logs,
+            markdownReport: generateMarkdownReport({
+              githubUrl: inputUrl,
+              owner: repoInfoRef.current.owner,
+              repo: repoInfoRef.current.repo,
+              summary: analysisResult.summary,
+              mainLanguages: analysisResult.mainLanguages,
+              techStackTags: analysisResult.techStackTags,
+              confirmedEntryFile,
+              filePaths: allFilePathsRef.current,
+              callChainTree: rootNode,
+              logs,
+            }),
+          };
+          saveProject(record);
+          addLog('保存记录', '分析结果已保存到本地', null, 'success');
+        } catch (e: any) {
+          addLog('保存记录', '保存失败', { error: e.message }, 'error');
+        }
+      }
 
     } catch (err: any) {
       addLog('递归分析', `递归分析失败`, { error: err.message }, 'error');
@@ -535,9 +655,15 @@ export const Analysis: React.FC = () => {
 
       config.onProgress?.(node, 'analysis_complete');
 
-      // 递归分析子函数
+      // 递归分析子函数（跳过 drillDown === -1 的函数以节省 token）
       for (const childFn of analysis.result.subFunctions) {
-        if (childFn.drillDown === -1 || depth >= maxDepth) {
+        // 跳过无需分析的函数，不添加到结果中
+        if (childFn.drillDown === -1) {
+          continue;
+        }
+        
+        // 检查深度限制
+        if (depth >= maxDepth) {
           node.children.push({
             id: Math.random().toString(36).substring(2, 9),
             functionName: childFn.name,
@@ -546,7 +672,7 @@ export const Analysis: React.FC = () => {
             drillDown: childFn.drillDown,
             depth: depth + 1,
             status: 'skipped',
-            statusReason: childFn.drillDown === -1 ? '标记为无需下钻分析' : '已达到最大递归深度',
+            statusReason: '已达到最大递归深度',
             children: [],
           });
           continue;
@@ -643,9 +769,25 @@ export const Analysis: React.FC = () => {
         <div className="flex items-center space-x-2 font-semibold text-lg">
           <Github size={24} />
           <span>RepoLens</span>
+          {historyRecord && (
+            <span className="ml-2 px-2 py-0.5 bg-emerald-500/10 text-emerald-400 text-xs rounded-full border border-emerald-500/20 flex items-center">
+              <History size={10} className="mr-1" />
+              历史记录
+            </span>
+          )}
         </div>
         
         <div className="ml-auto flex items-center space-x-3 text-sm">
+          {aiAnalysis && !historyRecord && (
+            <button 
+              onClick={saveAnalysisResult}
+              className="flex items-center px-3 py-1.5 rounded-md transition-colors text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800"
+              title="保存分析结果"
+            >
+              <Save size={16} className="mr-1.5" />
+              保存
+            </button>
+          )}
           <button 
             onClick={() => setShowFileTree(!showFileTree)} 
             className={`flex items-center px-3 py-1.5 rounded-md transition-colors ${showFileTree ? 'bg-zinc-800 text-zinc-100' : 'text-zinc-500 hover:text-zinc-300'}`}

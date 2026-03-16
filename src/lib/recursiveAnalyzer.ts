@@ -242,25 +242,12 @@ export async function recursiveAnalyze(
     node.status = 'completed';
     config.onProgress?.(node, 'analysis_complete');
 
-    // 处理子函数
+    // 处理子函数（跳过 drillDown === -1 的函数以节省 token）
     const subFunctions = analysisResult.result.subFunctions;
     
     for (const subFn of subFunctions) {
-      // 跳过 drillDown = -1 的函数
+      // 跳过无需分析的函数，不添加到结果中
       if (subFn.drillDown === -1) {
-        const childNode: RecursiveAnalysisNode = {
-          id: generateId(),
-          functionName: subFn.name,
-          filePath: subFn.file,
-          description: subFn.description,
-          drillDown: subFn.drillDown,
-          depth: depth + 1,
-          status: 'skipped',
-          statusReason: '标记为无需下钻分析的函数',
-          children: [],
-        };
-        node.children.push(childNode);
-        config.onProgress?.(childNode, 'skipped_drill_down');
         continue;
       }
 
