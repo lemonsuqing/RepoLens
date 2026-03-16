@@ -14,10 +14,14 @@ import {
   RecursiveAnalysisNode, 
   FunctionModule,
   MODULE_COLORS,
-  getMaxRecursionDepth 
+  getMaxRecursionDepth,
+  getAIStatistics,
+  resetAIStatistics,
+  getCacheSize,
+  AIStatistics
 } from '../lib/ai';
 import { recursiveAnalyze, getAnalysisStats, RecursiveAnalysisConfig } from '../lib/recursiveAnalyzer';
-import { ActivityLog, LogEntry } from '../components/ActivityLog';
+import { ActivityLog, LogEntry, AIStats } from '../components/ActivityLog';
 import { Panorama } from '../components/Panorama';
 import { 
   saveProject, 
@@ -54,6 +58,7 @@ export const Analysis: React.FC = () => {
 
   const [selectedFile, setSelectedFile] = useState<FileNode | null>(null);
   const [fileContent, setFileContent] = useState('');
+  const [highlightLine, setHighlightLine] = useState<number | undefined>();
   const [isLoadingFile, setIsLoadingFile] = useState(false);
   const [fileError, setFileError] = useState('');
 
@@ -82,6 +87,8 @@ export const Analysis: React.FC = () => {
   const [showPanorama, setShowPanorama] = useState(true);
 
   const [logs, setLogs] = useState<LogEntry[]>([]);
+  const [aiStats, setAiStats] = useState<AIStats>({ totalCalls: 0, totalInputTokens: 0, totalOutputTokens: 0 });
+  const [cacheHits, setCacheHits] = useState(0);
   const initializedUrl = useRef<string | null>(null);
   const [isLoadingFromHistory, setIsLoadingFromHistory] = useState(false);
   const [historyRecord, setHistoryRecord] = useState<ProjectRecord | null>(null);
@@ -436,9 +443,32 @@ export const Analysis: React.FC = () => {
         allFilePathsRef.current
       );
 
+      // 更新 AI 统计
+      const currentStats = getAIStatistics();
+      setAiStats({
+        totalCalls: currentStats.totalCalls,
+        totalInputTokens: currentStats.totalInputTokens,
+        totalOutputTokens: currentStats.totalOutputTokens,
+        cacheHits: cacheHits,
+      });
+
       addLog('递归分析', `入口函数分析完成: ${initialAnalysis.result.entryFunction.name}`, {
         subFunctionsCount: initialAnalysis.result.subFunctions.length,
+        入口函数描述: initialAnalysis.result.entryFunction.description,
       }, 'success');
+      
+      // AI 请求响应日志
+      if (initialAnalysis.rawRequest) {
+        addLog('AI 请求', `入口函数分析请求`, {
+          model: initialAnalysis.rawRequest.model,
+          promptLength: JSON.stringify(initialAnalysis.rawRequest.messages).length,
+        }, 'ai');
+      }
+      addLog('AI 响应', `入口函数分析响应`, {
+        responseLength: initialAnalysis.rawResponse.length,
+        entryFunction: initialAnalysis.result.entryFunction.name,
+        subFunctions: initialAnalysis.result.subFunctions.map((f: any) => f.name),
+      }, 'ai');
 
       // 创建根节点
       const rootNode: RecursiveAnalysisNode = {
@@ -612,6 +642,7 @@ export const Analysis: React.FC = () => {
     // 尝试获取文件内容并定位函数
     let foundContent: string | null = null;
     let foundFile: string = subFn.file;
+    let foundStartLine: number | undefined = undefined;
     
     // 阶段1: 在父文件中搜索
     try {
@@ -651,6 +682,7 @@ export const Analysis: React.FC = () => {
           
           foundContent = lines.slice(startLine - 1, Math.min(endLine, startLine + 100)).join('\n');
           foundFile = parentFilePath;
+          foundStartLine = startLine;
           break;
         }
       }
@@ -695,6 +727,7 @@ export const Analysis: React.FC = () => {
             
             foundContent = lines.slice(startLine - 1, Math.min(endLine, startLine + 100)).join('\n');
             foundFile = subFn.file;
+            foundStartLine = startLine;
             break;
           }
         }
@@ -748,6 +781,7 @@ export const Analysis: React.FC = () => {
         depth,
         status: 'completed',
         children: [],
+        startLine: foundStartLine,
       };
 
       config.onProgress?.(node, 'analysis_complete');
@@ -808,13 +842,14 @@ export const Analysis: React.FC = () => {
     }
   };
 
-  const handleSelectFile = async (node: FileNode) => {
+  const handleSelectFile = async (node: FileNode, lineToHighlight?: number) => {
     if (node.type === 'tree') return;
     
     setSelectedFile(node);
     setFileError('');
     setIsLoadingFile(true);
     setFileContent('');
+    setHighlightLine(undefined);
 
     const repoInfo = parseGithubUrl(urlParam);
     if (!repoInfo) return;
@@ -822,11 +857,50 @@ export const Analysis: React.FC = () => {
     try {
       const content = await fetchFileContentWithCache(repoInfo.owner, repoInfo.repo, node.path);
       setFileContent(content);
+      // 设置高亮行（延迟设置以确保内容渲染完成）
+      if (lineToHighlight) {
+        setTimeout(() => setHighlightLine(lineToHighlight), 100);
+      }
     } catch (err: any) {
       setFileError(err.message || 'Failed to load file content');
     } finally {
       setIsLoadingFile(false);
     }
+  };
+
+  // 处理全景图节点点击，打开对应源代码文件并定位行号
+  const handlePanoramaNodeClick = async (filePath: string, functionName: string, startLine?: number) => {
+    if (!filePath || filePath === 'unknown') return;
+    
+    // 检查文件是否已经在文件树中
+    const findFileInNodes = (nodes: FileNode[], path: string): FileNode | null => {
+      for (const node of nodes) {
+        if (node.path === path && node.type === 'blob') return node;
+        if (node.children) {
+          const found = findFileInNodes(node.children, path);
+          if (found) return found;
+        }
+      }
+      return null;
+    };
+    
+    const fileNode = findFileInNodes(nodes, filePath);
+    if (fileNode) {
+      // 文件在文件树中，直接选中并设置高亮行
+      await handleSelectFile(fileNode, startLine);
+    } else {
+      // 文件不在文件树中，创建临时节点
+      const tempNode: FileNode = {
+        path: filePath,
+        name: filePath.split('/').pop() || filePath,
+        type: 'blob',
+        sha: '',
+        url: '',
+      };
+      await handleSelectFile(tempNode, startLine);
+    }
+    
+    addLog('源码定位', `已打开文件并定位: ${filePath}${startLine ? `:${startLine}` : ''}`, { functionName, startLine }, 'info');
   };
 
   const getLanguage = (filename: string) => {
@@ -938,7 +1012,7 @@ export const Analysis: React.FC = () => {
             </button>
           </form>
 
-          <ActivityLog logs={logs} />
+          <ActivityLog logs={logs} aiStats={aiStats} />
           
           {/* Workflow Status */}
           {(workflowStatus !== 'idle' || isAnalyzingModules) && (
@@ -1239,6 +1313,7 @@ export const Analysis: React.FC = () => {
                 language={selectedFile ? getLanguage(selectedFile.name) : 'text'}
                 filename={selectedFile?.path || ''}
                 isLoading={isLoadingFile}
+                highlightLine={highlightLine}
               />
             )}
           </div>
@@ -1265,6 +1340,7 @@ export const Analysis: React.FC = () => {
                 modules={modules}
                 functionModuleMap={functionModuleMap}
                 selectedModuleId={selectedModuleId}
+                onNodeClick={handlePanoramaNodeClick}
               />
             </div>
           </div>

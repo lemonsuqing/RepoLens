@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo } from 'react';
+import React, { useEffect, useMemo, useCallback } from 'react';
 import {
   ReactFlow,
   Controls,
@@ -9,7 +9,8 @@ import {
   Position,
   NodeProps,
   Edge,
-  Node
+  Node,
+  NodeMouseHandler
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
 import { RecursiveAnalysisNode, FunctionModule, MODULE_COLORS } from '../lib/ai';
@@ -47,7 +48,10 @@ const FunctionNode = ({ data }: NodeProps) => {
   const highlightRing = isHighlighted && !isDimmed ? 'ring-2 ring-offset-2 ring-offset-zinc-50' : '';
   
   return (
-    <div className={`bg-white text-zinc-900 rounded-xl border-2 shadow-sm w-64 overflow-hidden font-sans ${statusColors[status as keyof typeof statusColors] || statusColors.completed} ${opacity} ${highlightRing} transition-all duration-200`}>
+    <div 
+      className={`bg-white text-zinc-900 rounded-xl border-2 shadow-sm w-64 overflow-hidden font-sans ${statusColors[status as keyof typeof statusColors] || statusColors.completed} ${opacity} ${highlightRing} transition-all duration-200 cursor-pointer hover:shadow-lg`}
+      title="点击查看源代码"
+    >
       <Handle type="target" position={Position.Left} id="left" className="w-2 h-2 bg-zinc-800 !-ml-1" />
       
       {/* Header with module color */}
@@ -134,6 +138,7 @@ interface PanoramaProps {
   modules?: FunctionModule[];
   functionModuleMap?: Record<string, string>;
   selectedModuleId?: string | null;
+  onNodeClick?: (filePath: string, functionName: string, startLine?: number) => void;
 }
 
 export const Panorama: React.FC<PanoramaProps> = ({ 
@@ -141,10 +146,22 @@ export const Panorama: React.FC<PanoramaProps> = ({
   entryFilePath, 
   modules = [], 
   functionModuleMap = {},
-  selectedModuleId = null 
+  selectedModuleId = null,
+  onNodeClick
 }) => {
   const [nodes, setNodes, onNodesChange] = useNodesState([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState([]);
+
+  // 处理节点点击事件
+  const handleNodeClick: NodeMouseHandler = useCallback((event, node) => {
+    if (onNodeClick && node.data.filePath) {
+      onNodeClick(
+        node.data.filePath as string,
+        node.data.name as string,
+        node.data.startLine as number | undefined
+      );
+    }
+  }, [onNodeClick]);
 
   // 将树形结构转换为扁平化的节点和边
   const { flatNodes, flatEdges } = useMemo(() => {
@@ -198,6 +215,7 @@ export const Panorama: React.FC<PanoramaProps> = ({
         data: {
           name: node.functionName,
           file: node.filePath,
+          filePath: node.filePath,
           description: node.description,
           drillDown: node.drillDown,
           depth: node.depth,
@@ -208,6 +226,7 @@ export const Panorama: React.FC<PanoramaProps> = ({
           moduleName: module?.name,
           isHighlighted,
           isDimmed,
+          startLine: node.startLine,
         },
       });
       
@@ -318,6 +337,7 @@ export const Panorama: React.FC<PanoramaProps> = ({
         edges={edges}
         onNodesChange={onNodesChange}
         onEdgesChange={onEdgesChange}
+        onNodeClick={handleNodeClick}
         nodeTypes={nodeTypes}
         fitView
         minZoom={0.1}

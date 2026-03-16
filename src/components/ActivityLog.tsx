@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { ChevronRight, ChevronDown, Terminal, CheckCircle, XCircle, Cpu, Info, Maximize, X } from 'lucide-react';
+import { ChevronRight, ChevronDown, Terminal, CheckCircle, XCircle, Cpu, Info, Maximize, X, Zap } from 'lucide-react';
 
 export interface LogEntry {
   id: string;
@@ -8,6 +8,13 @@ export interface LogEntry {
   message: string;
   details?: any;
   type: 'info' | 'success' | 'error' | 'ai';
+}
+
+export interface AIStats {
+  totalCalls: number;
+  totalInputTokens: number;
+  totalOutputTokens: number;
+  cacheHits?: number;
 }
 
 export const truncateLongStrings = (val: any): any => {
@@ -79,22 +86,43 @@ const LogItem: React.FC<{ log: LogEntry }> = ({ log }) => {
   );
 };
 
-export const ActivityLog: React.FC<{ logs: LogEntry[] }> = ({ logs }) => {
+export const ActivityLog: React.FC<{ logs: LogEntry[]; aiStats?: AIStats }> = ({ logs, aiStats }) => {
   const [isFullscreen, setIsFullscreen] = useState(false);
 
   return (
     <>
-      <div className="flex flex-col border border-zinc-800/50 rounded-xl bg-zinc-900/20 overflow-hidden mt-4 shrink-0 max-h-64">
+      <div className="flex flex-col border border-zinc-800/50 rounded-xl bg-zinc-900/20 overflow-hidden mt-4 shrink-0 max-h-80">
         <div className="flex items-center justify-between px-3 py-2 border-b border-zinc-800/50 bg-zinc-900/50">
           <div className="flex items-center space-x-2">
             <Terminal size={14} className="text-zinc-400" />
             <h2 className="font-semibold text-xs uppercase tracking-wider text-zinc-300">工作日志</h2>
           </div>
-          <button onClick={() => setIsFullscreen(true)} className="text-zinc-400 hover:text-zinc-100 transition-colors">
-            <Maximize size={14} />
-          </button>
+          <div className="flex items-center space-x-2">
+            <button onClick={() => setIsFullscreen(true)} className="text-zinc-400 hover:text-zinc-100 transition-colors">
+              <Maximize size={14} />
+            </button>
+          </div>
         </div>
-        <div className="flex-1 overflow-y-auto p-2">
+        
+        {/* AI 统计信息 */}
+        {aiStats && aiStats.totalCalls > 0 && (
+          <div className="px-3 py-2 border-b border-zinc-800/50 bg-purple-500/5">
+            <div className="flex items-center space-x-1 mb-1">
+              <Zap size={12} className="text-purple-400" />
+              <span className="text-[10px] font-semibold text-purple-400 uppercase">AI 调用统计</span>
+            </div>
+            <div className="flex flex-wrap gap-x-3 gap-y-1 text-[10px] text-zinc-400">
+              <span>调用: <span className="text-zinc-200 font-mono">{aiStats.totalCalls}</span> 次</span>
+              <span>输入: <span className="text-zinc-200 font-mono">{aiStats.totalInputTokens.toLocaleString()}</span> tokens</span>
+              <span>输出: <span className="text-zinc-200 font-mono">{aiStats.totalOutputTokens.toLocaleString()}</span> tokens</span>
+              {aiStats.cacheHits !== undefined && aiStats.cacheHits > 0 && (
+                <span className="text-emerald-400">缓存命中: <span className="font-mono">{aiStats.cacheHits}</span> 次</span>
+              )}
+            </div>
+          </div>
+        )}
+        
+        <div className="flex-1 overflow-y-auto p-2 max-h-48">
           {logs.length === 0 ? (
             <div className="text-xs text-zinc-500 text-center py-4">暂无日志</div>
           ) : (
@@ -115,6 +143,25 @@ export const ActivityLog: React.FC<{ logs: LogEntry[] }> = ({ logs }) => {
                 <X size={18} />
               </button>
             </div>
+            
+            {/* AI 统计信息 (全屏模式) */}
+            {aiStats && aiStats.totalCalls > 0 && (
+              <div className="px-4 py-2 border-b border-zinc-800/50 bg-purple-500/5">
+                <div className="flex items-center space-x-1 mb-1">
+                  <Zap size={12} className="text-purple-400" />
+                  <span className="text-xs font-semibold text-purple-400 uppercase">AI 调用统计</span>
+                </div>
+                <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-zinc-400">
+                  <span>调用: <span className="text-zinc-200 font-mono">{aiStats.totalCalls}</span> 次</span>
+                  <span>输入: <span className="text-zinc-200 font-mono">{aiStats.totalInputTokens.toLocaleString()}</span> tokens</span>
+                  <span>输出: <span className="text-zinc-200 font-mono">{aiStats.totalOutputTokens.toLocaleString()}</span> tokens</span>
+                  {aiStats.cacheHits !== undefined && aiStats.cacheHits > 0 && (
+                    <span className="text-emerald-400">缓存命中: <span className="font-mono">{aiStats.cacheHits}</span> 次</span>
+                  )}
+                </div>
+              </div>
+            )}
+            
             <div className="flex-1 overflow-y-auto p-4">
               {logs.length === 0 ? (
                 <div className="text-sm text-zinc-500 text-center py-8">暂无日志</div>

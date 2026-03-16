@@ -10,6 +10,130 @@ const client = new OpenAI({
 const MODEL = process.env.OPENAI_MODEL || 'LongCat-Flash-Chat';
 const MAX_RECURSION_DEPTH = parseInt(process.env.MAX_RECURSION_DEPTH || '2', 10);
 
+// ============ AI 调用统计 ============
+export interface AIStatistics {
+  totalCalls: number;
+  totalInputTokens: number;
+  totalOutputTokens: number;
+  calls: Array<{
+    timestamp: Date;
+    functionName: string;
+    inputTokens: number;
+    outputTokens: number;
+  }>;
+}
+
+// 全局统计对象
+let aiStatistics: AIStatistics = {
+  totalCalls: 0,
+  totalInputTokens: 0,
+  totalOutputTokens: 0,
+  calls: [],
+};
+
+/**
+ * 获取 AI 统计信息
+ */
+export function getAIStatistics(): AIStatistics {
+  return { ...aiStatistics };
+}
+
+/**
+ * 重置 AI 统计信息
+ */
+export function resetAIStatistics(): void {
+  aiStatistics = {
+    totalCalls: 0,
+    totalInputTokens: 0,
+    totalOutputTokens: 0,
+    calls: [],
+  };
+}
+
+/**
+ * 记录 AI 调用统计
+ */
+function recordAICall(functionName: string, inputTokens: number, outputTokens: number): void {
+  aiStatistics.totalCalls++;
+  aiStatistics.totalInputTokens += inputTokens;
+  aiStatistics.totalOutputTokens += outputTokens;
+  aiStatistics.calls.push({
+    timestamp: new Date(),
+    functionName,
+    inputTokens,
+    outputTokens,
+  });
+}
+
+/**
+ * 估算 token 数量（简单估算：英文约 4 字符 = 1 token，中文约 2 字符 = 1 token）
+ */
+function estimateTokens(text: string): number {
+  if (!text) return 0;
+  const chineseChars = (text.match(/[\u4e00-\u9fa5]/g) || []).length;
+  const otherChars = text.length - chineseChars;
+  return Math.ceil(chineseChars / 2 + otherChars / 4);
+}
+
+// ============ 函数分析缓存 ============
+interface CachedAnalysis {
+  functionName: string;
+  filePath: string;
+  content: string;
+  result: SubFunctionAnalysisResult;
+  timestamp: number;
+}
+
+// 函数分析缓存（使用函数名+文件路径作为key）
+const analysisCache = new Map<string, CachedAnalysis>();
+
+/**
+ * 生成缓存键
+ */
+function getCacheKey(functionName: string, filePath: string): string {
+  return `${functionName}@${filePath}`;
+}
+
+/**
+ * 获取缓存的分析结果
+ */
+export function getCachedAnalysis(functionName: string, filePath: string): SubFunctionAnalysisResult | null {
+  const key = getCacheKey(functionName, filePath);
+  const cached = analysisCache.get(key);
+  if (cached) {
+    return cached.result;
+  }
+  return null;
+}
+
+/**
+ * 缓存分析结果
+ */
+function cacheAnalysis(functionName: string, filePath: string, content: string, result: SubFunctionAnalysisResult): void {
+  const key = getCacheKey(functionName, filePath);
+  analysisCache.set(key, {
+    functionName,
+    filePath,
+    content,
+    result,
+    timestamp: Date.now(),
+  });
+}
+
+/**
+ * 获取缓存大小
+ */
+export function getCacheSize(): number {
+  return analysisCache.size;
+}
+
+/**
+ * 清空缓存
+ */
+export function clearAnalysisCache(): void {
+  analysisCache.clear();
+}
+
 /**
  * 健壮的 JSON 解析函数
  * 支持多种容错策略：
@@ -177,6 +301,17 @@ Respond with a JSON object in this exact format:
   const text = response.choices[0]?.message?.content;
   if (!text) throw new Error("No response from AI");
   
+  // 记录 AI 统计
+  const usage = response.usage;
+  if (usage) {
+    recordAICall('analyzeRepoFiles', usage.prompt_tokens, usage.completion_tokens);
+  } else {
+    // 如果没有 usage 信息，估算 token 数量
+    const estimatedInput = estimateTokens(prompt);
+    const estimatedOutput = estimateTokens(text);
+    recordAICall('analyzeRepoFiles', estimatedInput, estimatedOutput);
+  }
+  
   const result = safeParseAIResponse<AIAnalysisResult>(
     text,
     {
@@ -255,6 +390,17 @@ Respond with a JSON object in this exact format:
 
   const text = response.choices[0]?.message?.content;
   if (!text) throw new Error("No response from AI");
+  
+  // 记录 AI 统计
+  const usage = response.usage;
+  if (usage) {
+    recordAICall('analyzeEntryFile', usage.prompt_tokens, usage.completion_tokens);
+  } else {
+    // 如果没有 usage 信息，估算 token 数量
+    const estimatedInput = estimateTokens(prompt);
+    const estimatedOutput = estimateTokens(text);
+    recordAICall('analyzeEntryFile', estimatedInput, estimatedOutput);
+  }
   
   const result = safeParseAIResponse<EntryFileAnalysisResult>(
     text,
@@ -398,6 +544,8 @@ export interface RecursiveAnalysisNode {
   status: 'pending' | 'analyzing' | 'completed' | 'skipped' | 'error';
   statusReason?: string;
   children: RecursiveAnalysisNode[];
+  startLine?: number;
+  endLine?: number;
 }
 
 /**
@@ -422,8 +570,19 @@ export async function analyzeFunctionCalls(
   filePath: string,
   fileContent: string,
   allFilePaths: string[]
-): Promise<SubFunctionAnalysisResponse> {
-  const prompt = `Analyze the following function from a GitHub repository to identify the key sub-functions it calls.
+): Promise<SubFunctionAnalysisResponse & { cacheHit?: boolean }> {
+  // 检查缓存
+  const cachedResult = getCachedAnalysis(functionName, filePath);
+  if (cachedResult) {
+    return {
+      result: cachedResult,
+      rawRequest: null,
+      rawResponse: '[FROM CACHE]',
+      cacheHit: true,
+    };
+  }
+  
+  const prompt = `Analyze the following function from a GitHub repository to identify the key sub-functions it calls that are related to core business logic flow.
 
 Project URL: ${githubUrl}
 Project Summary: ${summary}
@@ -443,20 +602,37 @@ ${allFilePaths.length > 500 ? '... (truncated)' : ''}
 \`\`\`
 
 Tasks:
-1. Identify up to 15 key sub-functions called by this function.
+1. Identify up to 10 key sub-functions called by this function that are related to CORE BUSINESS LOGIC FLOW.
 2. For each sub-function, determine if it's worth further drill-down analysis:
-   - drillDown = 1: Core business logic, worth analyzing deeper
-   - drillDown = 0: Uncertain, may need analysis
-   - drillDown = -1: System/library functions, utility functions, getters/setters, or trivial functions - NOT worth analyzing
+   - drillDown = 1: Core business logic function, worth analyzing deeper
+   - drillDown = -1: Utility/helper functions - NOT worth analyzing
 3. Guess which file each sub-function might be defined in.
 4. Provide a brief description of what each function likely does.
 
-IMPORTANT: 
-- Skip system functions (console.log, fetch, setTimeout, etc.)
-- Skip library/framework functions (React.useState, express.Router, etc.)
-- Skip simple utility functions (getters, setters, formatters)
-- Focus on business logic and custom functions
-- Provide all descriptions and text in Simplified Chinese (简体中文).
+CRITICAL FILTERING RULES - DO NOT include functions that are:
+- Data structure operations: array operations (push, pop, map, filter, reduce, forEach, find, indexOf, etc.), object operations (Object.keys, Object.values, JSON.parse/stringify, etc.)
+- String operations: string manipulation (split, join, replace, substring, trim, toLowerCase, toUpperCase, concat, etc.)
+- Type conversions: parseInt, parseFloat, toString, Number, String, Boolean
+- Memory operations: malloc, free, new, delete, realloc
+- Standard I/O: printf, scanf, cout, cin, print, input, read, write
+- Math operations: Math.*, arithmetic operations
+- Simple getters/setters or property accessors
+- Callback or event handler registration functions
+
+ONLY INCLUDE functions that:
+- Implement core business logic or algorithmic flow
+- Perform meaningful data transformations specific to the project
+- Coordinate multiple operations in the business flow
+- Are part of the main processing pipeline
+
+For Object-Oriented languages (C++, Java, C#, etc.):
+- Return function names in ClassName::FunctionName format for class member functions
+- Example: Parser::parseExpression, Lexer::getNextToken
+
+For non-OO languages (C, Go, etc.):
+- Return plain function names
+
+Provide all descriptions in Simplified Chinese (简体中文).
 
 Respond with a JSON object in this exact format:
 {
@@ -466,7 +642,7 @@ Respond with a JSON object in this exact format:
   },
   "subFunctions": [
     {
-      "name": "sub-function name",
+      "name": "sub-function name (use ClassName::FunctionName for OO languages)",
       "file": "guessed file path",
       "description": "description in Simplified Chinese",
       "drillDown": 1
@@ -480,7 +656,7 @@ Respond with a JSON object in this exact format:
     messages: [
       {
         role: 'system' as const,
-        content: 'You are a code analysis assistant. Always respond with valid JSON. Provide all text in Simplified Chinese (简体中文). Focus on identifying meaningful business logic functions, not system/library/utility functions.'
+        content: 'You are a code analysis assistant. Always respond with valid JSON. Provide all text in Simplified Chinese (简体中文). Focus ONLY on core business logic functions. Skip all utility, data structure, string manipulation, and standard library functions. For OO languages, use ClassName::FunctionName format.'
       },
       {
         role: 'user' as const,
@@ -495,6 +671,17 @@ Respond with a JSON object in this exact format:
   const text = response.choices[0]?.message?.content;
   if (!text) throw new Error("No response from AI");
   
+  // 记录 AI 统计
+  const usage = response.usage;
+  if (usage) {
+    recordAICall(`analyzeFunctionCalls(${functionName})`, usage.prompt_tokens, usage.completion_tokens);
+  } else {
+    // 如果 API 不返回 token 统计，使用估算
+    const estimatedInput = estimateTokens(JSON.stringify(requestConfig));
+    const estimatedOutput = estimateTokens(text);
+    recordAICall(`analyzeFunctionCalls(${functionName})`, estimatedInput, estimatedOutput);
+  }
+  
   const result = safeParseAIResponse<SubFunctionAnalysisResult>(
     text,
     {
@@ -507,10 +694,14 @@ Respond with a JSON object in this exact format:
     'analyzeFunctionCalls'
   );
   
+  // 缓存结果
+  cacheAnalysis(functionName, filePath, fileContent, result);
+  
   return {
     result,
     rawRequest: requestConfig,
-    rawResponse: text
+    rawResponse: text,
+    cacheHit: false,
   };
 }
 
@@ -578,10 +769,18 @@ Respond with a JSON object:
 
 /**
  * 生成函数定义的正则表达式模式
+ * 支持普通函数名和 ClassName::FunctionName 格式
  */
 export function generateFunctionPatterns(functionName: string, language: string): RegExp[] {
   const patterns: RegExp[] = [];
   const escapedName = functionName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  
+  // 检查是否是 ClassName::FunctionName 格式
+  const classMethodMatch = functionName.match(/^(.+)::(.+)$/);
+  const className = classMethodMatch ? classMethodMatch[1] : null;
+  const methodName = classMethodMatch ? classMethodMatch[2] : functionName;
+  const escapedMethodName = methodName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const escapedClassName = className ? className.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') : null;
   
   switch (language.toLowerCase()) {
     case 'typescript':
@@ -605,6 +804,10 @@ export function generateFunctionPatterns(functionName: string, language: string)
       patterns.push(new RegExp(`def\\s+${escapedName}\\s*\\([^)]*\\)`, 'm'));
       // async def funcName(
       patterns.push(new RegExp(`async\\s+def\\s+${escapedName}\\s*\\([^)]*\\)`, 'm'));
+      // class method: def methodName(self, ...
+      if (className) {
+        patterns.push(new RegExp(`def\\s+${escapedMethodName}\\s*\\(self`, 'm'));
+      }
       break;
       
     case 'go':
@@ -612,15 +815,40 @@ export function generateFunctionPatterns(functionName: string, language: string)
       patterns.push(new RegExp(`func\\s+(?:\\([^)]+\\)\\s*)?${escapedName}\\s*\\(`, 'm'));
       break;
       
+    case 'c':
+    case 'cpp':
+    case 'csharp':
+      if (className) {
+        // C++ 类成员函数: ClassName::methodName
+        patterns.push(new RegExp(`${escapedClassName}\\s*::\\s*${escapedMethodName}\\s*\\(`, 'm'));
+        // C++ 类内定义: returnType ClassName::methodName(
+        patterns.push(new RegExp(`(?:virtual\\s+)?(?:static\\s+)?[a-zA-Z_][\\w:<>\\s*&]*\\s+${escapedClassName}\\s*::\\s*${escapedMethodName}\\s*\\(`, 'm'));
+        // 类内部定义的成员函数
+        patterns.push(new RegExp(`(?:virtual\\s+)?(?:static\\s+)?[a-zA-Z_][\\w:<>\\s*&]*\\s+${escapedMethodName}\\s*\\([^)]*\\)\\s*(?:const\\s*)?(?:override\\s*)?\\{`, 'm'));
+      } else {
+        // 普通 C 函数
+        patterns.push(new RegExp(`[a-zA-Z_][\\w]*\\s+${escapedName}\\s*\\(`, 'm'));
+        patterns.push(new RegExp(`${escapedName}\\s*\\([^)]*\\)\\s*\\{`, 'm'));
+      }
+      break;
+      
     case 'java':
     case 'kotlin':
-      // public void funcName( or private static void funcName(
-      patterns.push(new RegExp(`(?:public|private|protected)?\\s*(?:static\\s+)?(?:[a-zA-Z<>]+\\s+)?${escapedName}\\s*\\([^)]*\\)`, 'm'));
+      if (className) {
+        // Java/Kotlin 类成员函数
+        patterns.push(new RegExp(`(?:public|private|protected)?\\s*(?:static\\s+)?(?:[a-zA-Z<>]+\\s+)?${escapedMethodName}\\s*\\([^)]*\\)`, 'm'));
+      } else {
+        patterns.push(new RegExp(`(?:public|private|protected)?\\s*(?:static\\s+)?(?:[a-zA-Z<>]+\\s+)?${escapedName}\\s*\\([^)]*\\)`, 'm'));
+      }
       break;
       
     case 'rust':
       // fn funcName(
       patterns.push(new RegExp(`(?:pub\\s+)?fn\\s+${escapedName}\\s*[<(]`, 'm'));
+      // impl block method
+      if (className) {
+        patterns.push(new RegExp(`fn\\s+${escapedMethodName}\\s*\\(`, 'm'));
+      }
       break;
       
     case 'php':
@@ -632,6 +860,10 @@ export function generateFunctionPatterns(functionName: string, language: string)
       // 通用模式
       patterns.push(new RegExp(`(?:function|def|fn|func)\\s+${escapedName}\\s*[\\(\\{]`, 'm'));
       patterns.push(new RegExp(`${escapedName}\\s*\\([^)]*\\)\\s*{`, 'm'));
+      // 类成员函数通用模式
+      if (className) {
+        patterns.push(new RegExp(`${escapedClassName}\\s*::\\s*${escapedMethodName}`, 'm'));
+      }
   }
   
   return patterns;
@@ -926,6 +1158,17 @@ Note:
 
   const text = response.choices[0]?.message?.content;
   if (!text) throw new Error("No response from AI");
+  
+  // 记录 AI 统计
+  const usage = response.usage;
+  if (usage) {
+    recordAICall('analyzeFunctionModules', usage.prompt_tokens, usage.completion_tokens);
+  } else {
+    // 如果没有 usage 信息，估算 token 数量
+    const estimatedInput = estimateTokens(prompt);
+    const estimatedOutput = estimateTokens(text);
+    recordAICall('analyzeFunctionModules', estimatedInput, estimatedOutput);
+  }
   
   const parsedResult = safeParseAIResponse<{ modules: { name: string; description: string; functionIds: string[] }[] }>(
     text,
