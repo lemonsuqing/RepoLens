@@ -13,7 +13,8 @@ import {
   NodeMouseHandler
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
-import { RecursiveAnalysisNode, FunctionModule, MODULE_COLORS } from '../lib/ai';
+import { RecursiveAnalysisNode, FunctionModule, MODULE_COLORS, RouteInfo, HttpMethod } from '../lib/ai';
+import { Globe, Zap } from 'lucide-react';
 
 // Custom Node Component
 const FunctionNode = ({ data }: NodeProps) => {
@@ -33,12 +34,27 @@ const FunctionNode = ({ data }: NodeProps) => {
     error: 'text-red-600',
   };
 
+  // HTTP 方法颜色映射
+  const httpMethodColors: Record<HttpMethod, { bg: string; text: string }> = {
+    'GET': { bg: 'bg-emerald-500', text: 'text-white' },
+    'POST': { bg: 'bg-blue-500', text: 'text-white' },
+    'PUT': { bg: 'bg-amber-500', text: 'text-white' },
+    'DELETE': { bg: 'bg-red-500', text: 'text-white' },
+    'PATCH': { bg: 'bg-purple-500', text: 'text-white' },
+    'HEAD': { bg: 'bg-zinc-500', text: 'text-white' },
+    'OPTIONS': { bg: 'bg-zinc-500', text: 'text-white' },
+    'ALL': { bg: 'bg-gradient-to-r from-emerald-500 to-blue-500', text: 'text-white' },
+  };
+
   const status = (data.status as string) || 'completed';
   const depth = (data.depth as number) || 0;
   const statusReason = data.statusReason as string | undefined;
   const moduleColor = data.moduleColor as string | undefined;
   const isHighlighted = data.isHighlighted as boolean;
   const isDimmed = data.isDimmed as boolean;
+  const route = data.route as RouteInfo | undefined;
+  const isBridgedEntry = data.isBridgedEntry as boolean | undefined;
+  const bridgeType = data.bridgeType as string | undefined;
   
   // 获取模块颜色信息
   const colorInfo = MODULE_COLORS.find(c => c.name === moduleColor) || MODULE_COLORS[0];
@@ -49,7 +65,7 @@ const FunctionNode = ({ data }: NodeProps) => {
   
   return (
     <div 
-      className={`bg-white text-zinc-900 rounded-xl border-2 shadow-sm w-64 overflow-hidden font-sans ${statusColors[status as keyof typeof statusColors] || statusColors.completed} ${opacity} ${highlightRing} transition-all duration-200 cursor-pointer hover:shadow-lg`}
+      className={`bg-white text-zinc-900 rounded-xl border-2 shadow-sm w-72 overflow-hidden font-sans ${statusColors[status as keyof typeof statusColors] || statusColors.completed} ${opacity} ${highlightRing} transition-all duration-200 cursor-pointer hover:shadow-lg`}
       title="点击查看源代码"
     >
       <Handle type="target" position={Position.Left} id="left" className="w-2 h-2 bg-zinc-800 !-ml-1" />
@@ -60,18 +76,43 @@ const FunctionNode = ({ data }: NodeProps) => {
         style={{ backgroundColor: moduleColor ? `${colorInfo.solid}20` : undefined }}
       >
         <span className="truncate flex-1">{data.file as string}</span>
-        {depth > 0 && (
-          <span className="ml-2 text-[10px] text-zinc-500 shrink-0">L{depth}</span>
-        )}
-        {moduleColor && (
-          <span 
-            className="ml-2 w-2 h-2 rounded-full shrink-0" 
-            style={{ backgroundColor: colorInfo.solid }}
-          />
-        )}
+        <div className="flex items-center gap-1.5 shrink-0">
+          {isBridgedEntry && (
+            <span className="flex items-center gap-0.5 px-1.5 py-0.5 bg-purple-500/10 text-purple-600 rounded text-[10px]" title="框架桥接入口">
+              <Zap size={10} />
+              {bridgeType || 'Controller'}
+            </span>
+          )}
+          {depth > 0 && (
+            <span className="text-[10px] text-zinc-500">L{depth}</span>
+          )}
+          {moduleColor && (
+            <span 
+              className="w-2 h-2 rounded-full" 
+              style={{ backgroundColor: colorInfo.solid }}
+            />
+          )}
+        </div>
       </div>
       
       <div className="p-3">
+        {/* Route info for Controller/bridge entries */}
+        {route && (
+          <div className="mb-2 p-2 bg-zinc-50 rounded-lg border border-zinc-200">
+            <div className="flex items-center gap-2 mb-1">
+              <Globe size={14} className="text-zinc-400 shrink-0" />
+              <span 
+                className={`px-2 py-0.5 rounded text-xs font-bold ${httpMethodColors[route.httpMethod]?.bg || 'bg-zinc-500'} ${httpMethodColors[route.httpMethod]?.text || 'text-white'}`}
+              >
+                {route.httpMethod}
+              </span>
+            </div>
+            <code className="text-sm font-mono text-blue-600 bg-blue-50 px-2 py-0.5 rounded block truncate">
+              {route.path}
+            </code>
+          </div>
+        )}
+        
         <div className="font-bold text-sm mb-1 truncate">{data.name as string}</div>
         <div className="text-xs text-zinc-600 line-clamp-2">{data.description as string}</div>
         
@@ -227,6 +268,11 @@ export const Panorama: React.FC<PanoramaProps> = ({
           isHighlighted,
           isDimmed,
           startLine: node.startLine,
+          // 框架桥接扩展
+          route: node.route,
+          isBridgedEntry: node.isBridgedEntry,
+          bridgeType: node.bridgeType,
+          className: node.className,
         },
       });
       

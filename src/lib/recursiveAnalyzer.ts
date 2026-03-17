@@ -8,11 +8,13 @@ import {
   isSystemFunction,
   getMaxRecursionDepth,
   SubFunctionInfo,
+  BusinessEntryPoint,
+  FrameworkInfo,
 } from './ai';
 
 // 重新导出类型
 export type RecursiveAnalysisConfig = AIRecursiveAnalysisConfig;
-export type { RecursiveAnalysisNode, FunctionLocationResult, SubFunctionInfo } from './ai';
+export type { RecursiveAnalysisNode, FunctionLocationResult, SubFunctionInfo, BusinessEntryPoint, FrameworkInfo } from './ai';
 
 /**
  * 生成唯一ID
@@ -154,6 +156,12 @@ function generateSearchPatterns(functionName: string, languages: string[]): stri
   const patterns: string[] = [];
   const escapedName = functionName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   
+  // 处理 ClassName::FunctionName 格式
+  const classMethodMatch = functionName.match(/^(.+)::(.+)$/);
+  const className = classMethodMatch ? classMethodMatch[1] : null;
+  const methodName = classMethodMatch ? classMethodMatch[2] : functionName;
+  const escapedMethodName = methodName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  
   if (languages.some(l => ['javascript', 'typescript', 'jsx', 'tsx'].includes(l.toLowerCase()))) {
     patterns.push(`function\\s+${escapedName}\\s*\\(`);
     patterns.push(`const\\s+${escapedName}\\s*=`);
@@ -169,7 +177,13 @@ function generateSearchPatterns(functionName: string, languages: string[]): stri
   }
   
   if (languages.some(l => ['java', 'kotlin'].includes(l.toLowerCase()))) {
-    patterns.push(`(?:public|private|protected)?\\s*(?:static\\s+)?(?:[a-zA-Z<>]+\\s+)?${escapedName}\\s*\\(`);
+    // Java 类方法搜索
+    if (className) {
+      patterns.push(`class\\s+${className.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`);
+      patterns.push(`${escapedMethodName}\\s*\\([^)]*\\)\\s*\\{`);
+    } else {
+      patterns.push(`(?:public|private|protected)?\\s*(?:static\\s+)?(?:[a-zA-Z<>]+\\s+)?${escapedName}\\s*\\(`);
+    }
   }
   
   // 通用模式
@@ -326,6 +340,246 @@ export async function recursiveAnalyze(
   }
 
   return node;
+}
+
+/**
+ * 桥接模式递归分析配置
+ */
+export interface BridgeAnalysisConfig extends RecursiveAnalysisConfig {
+  frameworkInfo: FrameworkInfo;
+}
+
+/**
+ * 执行桥接模式的递归分析
+ * 从框架的入口点（如 Controller）开始追踪调用链
+ */
+export async function bridgedRecursiveAnalyze(
+  entryPoints: BusinessEntryPoint[],
+  config: BridgeAnalysisConfig,
+  allFilePaths: string[],
+  mainLanguages: string[],
+  githubUrl: string,
+  summary: string
+): Promise<RecursiveAnalysisNode> {
+  const maxDepth = config.maxDepth || getMaxRecursionDepth();
+  
+  // 创建虚拟根节点，代表框架入口
+  const rootNode: RecursiveAnalysisNode = {
+    id: 'bridge-root',
+    functionName: config.frameworkInfo.displayName,
+    filePath: '',
+    description: `通过框架桥接发现 ${entryPoints.length} 个业务入口点`,
+    drillDown: 1,
+    depth: 0,
+    status: 'completed',
+    children: [],
+    isBridgedEntry: true,
+    bridgeType: 'controller',
+  };
+
+  // 处理每个入口点（限制并发数）
+  const batchSize = 3;
+  
+  for (let i = 0; i < entryPoints.length; i += batchSize) {
+    const batch = entryPoints.slice(i, i + batchSize);
+    
+    const batchResults = await Promise.all(
+      batch.map(async (entryPoint) => {
+        return analyzeBridgeEntryPoint(
+          entryPoint,
+          config,
+          allFilePaths,
+          mainLanguages,
+          githubUrl,
+          summary,
+          maxDepth
+        );
+      })
+    );
+
+    rootNode.children.push(...batchResults);
+  }
+
+  return rootNode;
+}
+
+/**
+ * 分析单个桥接入口点
+ */
+async function analyzeBridgeEntryPoint(
+  entryPoint: BusinessEntryPoint,
+  config: RecursiveAnalysisConfig,
+  allFilePaths: string[],
+  mainLanguages: string[],
+  githubUrl: string,
+  summary: string,
+  maxDepth: number
+): Promise<RecursiveAnalysisNode> {
+  try {
+    // 获取入口点所在文件的内容
+    const fileContent = await config.fetchFileContent(entryPoint.filePath);
+    const language = getLanguageFromPath(entryPoint.filePath);
+    
+    // 创建入口节点
+    const entryNode: RecursiveAnalysisNode = {
+      id: entryPoint.id,
+      functionName: entryPoint.functionName,
+      filePath: entryPoint.filePath,
+      description: entryPoint.description || entryPoint.functionName,
+      drillDown: 1,
+      depth: 1,
+      status: 'analyzing',
+      children: [],
+      startLine: entryPoint.startLine,
+      endLine: entryPoint.endLine,
+      route: entryPoint.route,
+      isBridgedEntry: true,
+      bridgeType: entryPoint.bridgeType || 'controller',
+      className: entryPoint.className,
+    };
+
+    config.onProgress?.(entryNode, 'start_analyzing');
+
+    // 提取函数体内容
+    let functionContent = fileContent;
+    
+    if (entryPoint.startLine && entryPoint.endLine) {
+      // 使用行号提取函数体
+      const lines = fileContent.split('\n');
+      const startIdx = Math.max(0, entryPoint.startLine - 1);
+      const endIdx = Math.min(lines.length, entryPoint.endLine);
+      functionContent = lines.slice(startIdx, endIdx).join('\n');
+    } else {
+      // 尝试在文件中定位函数
+      const found = findFunctionInContent(fileContent, entryPoint.functionName, language);
+      if (found) {
+        functionContent = found.content;
+        entryNode.startLine = found.startLine;
+        entryNode.endLine = found.endLine;
+      }
+    }
+
+    // 分析函数调用
+    const analysisResult = await analyzeFunctionCalls(
+      githubUrl,
+      summary,
+      entryPoint.functionName,
+      entryPoint.filePath,
+      functionContent,
+      allFilePaths
+    );
+
+    entryNode.description = analysisResult.result.entryFunction.description || entryNode.description;
+    entryNode.status = 'completed';
+    config.onProgress?.(entryNode, 'analysis_complete');
+
+    // 递归分析子函数
+    for (const subFn of analysisResult.result.subFunctions) {
+      // 跳过无需分析的函数
+      if (subFn.drillDown === -1) {
+        continue;
+      }
+
+      // 检查深度限制
+      if (maxDepth < 1) {
+        entryNode.children.push({
+          id: generateId(),
+          functionName: subFn.name,
+          filePath: subFn.file,
+          description: subFn.description,
+          drillDown: subFn.drillDown,
+          depth: 2,
+          status: 'skipped',
+          statusReason: '已达到最大递归深度',
+          children: [],
+        });
+        continue;
+      }
+
+      // 检查是否为系统函数
+      if (isSystemFunction(subFn.name)) {
+        entryNode.children.push({
+          id: generateId(),
+          functionName: subFn.name,
+          filePath: subFn.file,
+          description: subFn.description,
+          drillDown: subFn.drillDown,
+          depth: 2,
+          status: 'skipped',
+          statusReason: '系统函数或库函数',
+          children: [],
+        });
+        continue;
+      }
+
+      // 定位并递归分析子函数
+      const locationResult = await locateFunction(
+        subFn.name,
+        subFn.file,
+        entryPoint.filePath,
+        config,
+        allFilePaths,
+        mainLanguages,
+        githubUrl,
+        summary
+      );
+
+      if (!locationResult.found) {
+        entryNode.children.push({
+          id: generateId(),
+          functionName: subFn.name,
+          filePath: subFn.file,
+          description: subFn.description,
+          drillDown: subFn.drillDown,
+          depth: 2,
+          status: 'skipped',
+          statusReason: '无法找到函数定义位置',
+          children: [],
+        });
+        continue;
+      }
+
+      // 递归分析
+      const childNode = await recursiveAnalyze(
+        subFn.name,
+        locationResult.filePath!,
+        locationResult.content!,
+        2,
+        config,
+        allFilePaths,
+        mainLanguages,
+        githubUrl,
+        summary,
+        entryPoint.id
+      );
+
+      childNode.filePath = locationResult.filePath!;
+      childNode.description = subFn.description;
+      childNode.drillDown = subFn.drillDown;
+      childNode.startLine = locationResult.startLine;
+      childNode.endLine = locationResult.endLine;
+
+      entryNode.children.push(childNode);
+    }
+
+    return entryNode;
+  } catch (error: any) {
+    return {
+      id: entryPoint.id,
+      functionName: entryPoint.functionName,
+      filePath: entryPoint.filePath,
+      description: entryPoint.description || '分析失败',
+      drillDown: 0,
+      depth: 1,
+      status: 'error',
+      statusReason: error.message || '分析失败',
+      children: [],
+      route: entryPoint.route,
+      isBridgedEntry: true,
+      bridgeType: entryPoint.bridgeType || 'controller',
+      className: entryPoint.className,
+    };
+  }
 }
 
 /**

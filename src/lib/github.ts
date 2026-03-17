@@ -12,6 +12,44 @@ export interface FileNode {
   children?: FileNode[];
 }
 
+/**
+ * 获取 GitHub Token（如果配置了的话）
+ */
+function getGithubToken(): string | null {
+  // 从环境变量获取（Vite 环境变量需要 VITE_ 前缀）
+  return import.meta.env.VITE_GITHUB_TOKEN || null;
+}
+
+/**
+ * 创建带认证的 fetch 请求
+ */
+async function githubFetch(url: string): Promise<Response> {
+  const token = getGithubToken();
+  const headers: Record<string, string> = {
+    'Accept': 'application/vnd.github.v3+json',
+  };
+  
+  if (token) {
+    headers['Authorization'] = `Bearer ${token}`;
+  }
+  
+  const res = await fetch(url, { headers });
+  
+  // 检查限流状态
+  const rateLimitRemaining = res.headers.get('X-RateLimit-Remaining');
+  const rateLimitReset = res.headers.get('X-RateLimit-Reset');
+  
+  if (res.status === 403 && rateLimitRemaining === '0') {
+    const resetTime = rateLimitReset ? new Date(parseInt(rateLimitReset) * 1000) : null;
+    const resetMsg = resetTime 
+      ? `限流将在 ${resetTime.toLocaleTimeString()} 重置` 
+      : '请稍后重试或配置 GitHub Token';
+    throw new Error(`GitHub API 限流已触发。${resetMsg}\n\n解决方案：\n1. 在项目根目录创建 .env.local 文件\n2. 添加: VITE_GITHUB_TOKEN=your_token_here\n3. 重启开发服务器\n\n获取 Token: https://github.com/settings/tokens`);
+  }
+  
+  return res;
+}
+
 export function parseGithubUrl(url: string): RepoInfo | null {
   try {
     const parsedUrl = new URL(url);
@@ -23,7 +61,7 @@ export function parseGithubUrl(url: string): RepoInfo | null {
     return {
       owner: parts[0],
       repo: parts[1].replace(/\.git$/, ''),
-    };
+    }
   } catch (e) {
     return null;
   }
@@ -31,20 +69,27 @@ export function parseGithubUrl(url: string): RepoInfo | null {
 
 export async function fetchRepoTree(owner: string, repo: string): Promise<FileNode[]> {
   // 1. Get default branch
-  const repoRes = await fetch(`https://api.github.com/repos/${owner}/${repo}`);
-  if (!repoRes.ok) throw new Error('Repository not found or API rate limit exceeded');
+  const repoRes = await githubFetch(`https://api.github.com/repos/${owner}/${repo}`);
+  if (!repoRes.ok) {
+    if (repoRes.status === 404) {
+      throw new Error(`仓库 ${owner}/${repo} 不存在或为私有仓库`);
+    }
+    throw new Error(`获取仓库信息失败 (HTTP ${repoRes.status})`);
+  }
   const repoData = await repoRes.json();
   const defaultBranch = repoData.default_branch;
 
-  if (!defaultBranch) throw new Error('Repository has no default branch');
+  if (!defaultBranch) throw new Error('仓库没有默认分支');
 
   // 2. Get tree
-  const treeRes = await fetch(`https://api.github.com/repos/${owner}/${repo}/git/trees/${defaultBranch}?recursive=1`);
-  if (!treeRes.ok) throw new Error('Failed to fetch repository tree');
+  const treeRes = await githubFetch(`https://api.github.com/repos/${owner}/${repo}/git/trees/${defaultBranch}?recursive=1`);
+  if (!treeRes.ok) {
+    throw new Error(`获取仓库文件树失败 (HTTP ${treeRes.status})`);
+  }
   const treeData = await treeRes.json();
 
   if (!treeData.tree || !Array.isArray(treeData.tree)) {
-    throw new Error('Invalid repository tree data');
+    throw new Error('无效的仓库文件树数据');
   }
 
   // 3. Build tree structure
@@ -96,8 +141,13 @@ export async function fetchRepoTree(owner: string, repo: string): Promise<FileNo
 }
 
 export async function fetchFileContent(owner: string, repo: string, path: string): Promise<string> {
-  const res = await fetch(`https://api.github.com/repos/${owner}/${repo}/contents/${path}`);
-  if (!res.ok) throw new Error('Failed to fetch file content');
+  const res = await githubFetch(`https://api.github.com/repos/${owner}/${repo}/contents/${path}`);
+  if (!res.ok) {
+    if (res.status === 404) {
+      throw new Error(`文件 ${path} 不存在`);
+    }
+    throw new Error(`获取文件内容失败 (HTTP ${res.status})`);
+  }
   const data = await res.json();
   
   if (data.encoding === 'base64') {
@@ -111,4 +161,24 @@ export async function fetchFileContent(owner: string, repo: string, path: string
   }
   
   return data.content || '';
+}
+
+/**
+ * 检查 GitHub API 限流状态
+ */
+export async function checkRateLimit(): Promise<{
+  limit: number;
+  remaining: number;
+  reset: Date;
+  authenticated: boolean;
+}> {
+  const res = await githubFetch('https://api.github.com/rate_limit');
+  const data = await res.json();
+  
+  return {
+    limit: data.rate.limit,
+    remaining: data.rate.remaining,
+    reset: new Date(data.rate.reset * 1000),
+    authenticated: data.rate.limit > 60, // 未认证用户限制 60，认证用户通常 5000
+  };
 }

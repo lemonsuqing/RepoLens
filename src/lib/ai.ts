@@ -1,5 +1,18 @@
 import OpenAI from 'openai';
 
+// 导入框架桥接模块（确保桥接器被注册）
+import './bridges';
+
+// 导出框架桥接相关的类型和函数（不导出 RouteInfo 和 HttpMethod，因为在此文件中已定义）
+export type { FrameworkType, FrameworkInfo, BusinessEntryPoint, BridgeAnalysisResult } from './frameworkBridge';
+export { 
+  detectFramework, 
+  needsBridging, 
+  performBridgeAnalysis, 
+  getBridge,
+  getFrameworkDisplayInfo 
+} from './frameworkBridge';
+
 // Initialize the OpenAI client with custom base URL for LongCat
 const client = new OpenAI({
   apiKey: process.env.OPENAI_API_KEY,
@@ -532,6 +545,27 @@ Respond with a JSON object in this exact format:
 // ============ 递归分析相关接口和函数 ============
 
 /**
+ * HTTP 方法
+ */
+export type HttpMethod = 'GET' | 'POST' | 'PUT' | 'DELETE' | 'PATCH' | 'HEAD' | 'OPTIONS' | 'ALL';
+
+/**
+ * 路由信息
+ */
+export interface RouteInfo {
+  httpMethod: HttpMethod;
+  path: string;
+  consumes?: string;
+  produces?: string;
+  description?: string;
+}
+
+/**
+ * 桥接入口类型
+ */
+export type BridgeEntryType = 'controller' | 'route' | 'handler' | 'endpoint' | 'view';
+
+/**
  * 递归分析节点 - 表示函数调用链中的一个节点
  */
 export interface RecursiveAnalysisNode {
@@ -546,6 +580,12 @@ export interface RecursiveAnalysisNode {
   children: RecursiveAnalysisNode[];
   startLine?: number;
   endLine?: number;
+  
+  // 框架桥接扩展字段
+  route?: RouteInfo;
+  isBridgedEntry?: boolean;
+  bridgeType?: BridgeEntryType;
+  className?: string;
 }
 
 /**

@@ -1,6 +1,6 @@
 import React, { useEffect, useState, useRef, useCallback } from 'react';
 import { useSearchParams, useNavigate } from 'react-router-dom';
-import { ArrowLeft, Search, Github, AlertCircle, Loader2, Sparkles, Code2, Layers, FileCode2, CheckCircle, LayoutPanelLeft, Code, GitMerge, BarChart3, Save, History, Trash2, Package } from 'lucide-react';
+import { ArrowLeft, Search, Github, AlertCircle, Loader2, Sparkles, Code2, Layers, FileCode2, CheckCircle, LayoutPanelLeft, Code, GitMerge, BarChart3, Save, History, Trash2, Package, Zap } from 'lucide-react';
 import { parseGithubUrl, fetchRepoTree, fetchFileContent, FileNode } from '../lib/github';
 import { FileTree } from '../components/FileTree';
 import { CodeViewer } from '../components/CodeViewer';
@@ -9,6 +9,7 @@ import {
   analyzeEntryFile, 
   analyzeSubFunctions, 
   analyzeFunctionModules,
+  analyzeFunctionCalls,
   extractFunctionsFromTree,
   AIAnalysisResult, 
   RecursiveAnalysisNode, 
@@ -18,9 +19,14 @@ import {
   getAIStatistics,
   resetAIStatistics,
   getCacheSize,
-  AIStatistics
+  AIStatistics,
+  detectFramework,
+  needsBridging,
+  performBridgeAnalysis,
+  FrameworkInfo,
+  BusinessEntryPoint,
 } from '../lib/ai';
-import { recursiveAnalyze, getAnalysisStats, RecursiveAnalysisConfig } from '../lib/recursiveAnalyzer';
+import { recursiveAnalyze, getAnalysisStats, RecursiveAnalysisConfig, bridgedRecursiveAnalyze, BridgeAnalysisConfig } from '../lib/recursiveAnalyzer';
 import { ActivityLog, LogEntry, AIStats } from '../components/ActivityLog';
 import { Panorama } from '../components/Panorama';
 import { 
@@ -78,6 +84,11 @@ export const Analysis: React.FC = () => {
   const [functionModuleMap, setFunctionModuleMap] = useState<Record<string, string>>({});
   const [isAnalyzingModules, setIsAnalyzingModules] = useState(false);
   const [selectedModuleId, setSelectedModuleId] = useState<string | null>(null);
+  
+  // 框架桥接状态
+  const [frameworkInfo, setFrameworkInfo] = useState<FrameworkInfo | null>(null);
+  const [bridgeEntryPoints, setBridgeEntryPoints] = useState<BusinessEntryPoint[]>([]);
+  const [isBridged, setIsBridged] = useState(false);
   
   // 工作流状态
   const [workflowStatus, setWorkflowStatus] = useState<WorkflowStatus>('idle');
@@ -376,6 +387,59 @@ export const Analysis: React.FC = () => {
     setIsAnalyzingEntry(false);
 
     if (foundEntryPath && foundEntryContent) {
+      // 检测框架类型
+      addLog('框架检测', '正在检测项目框架类型...', null, 'info');
+      
+      const detectedFramework = await detectFramework(
+        allPaths,
+        analysisResult.techStackTags,
+        analysisResult.mainLanguages,
+        async (path: string) => fetchFileContentWithCache(repoInfo.owner, repoInfo.repo, path)
+      );
+      
+      if (detectedFramework) {
+        setFrameworkInfo(detectedFramework);
+        addLog('框架检测', `检测到框架: ${detectedFramework.displayName}`, { 
+          type: detectedFramework.type, 
+          confidence: detectedFramework.confidence,
+          detectedBy: detectedFramework.detectedBy 
+        }, 'success');
+        
+        // 检查是否需要桥接
+        if (needsBridging(detectedFramework)) {
+          addLog('框架桥接', `框架需要桥接分析，正在发现业务入口点...`, null, 'info');
+          
+          const bridgeResult = await performBridgeAnalysis(
+            detectedFramework,
+            allPaths,
+            async (path: string) => fetchFileContentWithCache(repoInfo.owner, repoInfo.repo, path)
+          );
+          
+          if (bridgeResult.entryPoints.length > 0) {
+            setBridgeEntryPoints(bridgeResult.entryPoints);
+            setIsBridged(true);
+            
+            addLog('框架桥接', bridgeResult.bridgeReason, { 
+              entryPointsCount: bridgeResult.entryPoints.length,
+              entryPoints: bridgeResult.entryPoints.map(ep => ({
+                name: ep.functionName,
+                file: ep.filePath,
+                route: ep.route ? `${ep.route.httpMethod} ${ep.route.path}` : undefined
+              }))
+            }, 'success');
+            
+            // 使用桥接入口点进行递归分析，传入框架信息
+            await performBridgedRecursiveAnalysis(bridgeResult.entryPoints, analysisResult, detectedFramework);
+            return;
+          } else {
+            addLog('框架桥接', '未找到业务入口点，使用传统分析模式', null, 'info');
+          }
+        }
+      } else {
+        addLog('框架检测', '未检测到需要桥接的框架，使用传统分析模式', null, 'info');
+      }
+      
+      // 传统分析模式
       await performRecursiveAnalysis(foundEntryPath, foundEntryContent, analysisResult);
     }
   };
@@ -607,6 +671,132 @@ export const Analysis: React.FC = () => {
 
     } catch (err: any) {
       addLog('递归分析', `递归分析失败`, { error: err.message }, 'error');
+      setWorkflowStatus('error');
+    } finally {
+      setIsAnalyzingSubFunctions(false);
+      setAnalysisProgress(null);
+    }
+  };
+
+  // 执行桥接模式的递归分析
+  const performBridgedRecursiveAnalysis = async (
+    entryPoints: BusinessEntryPoint[],
+    analysisResult: AIAnalysisResult,
+    framework: FrameworkInfo
+  ) => {
+    setIsAnalyzingSubFunctions(true);
+    setAnalysisProgress(null);
+    
+    const maxDepth = getMaxRecursionDepth();
+    addLog('桥接分析', `开始桥接模式递归分析，发现 ${entryPoints.length} 个入口点`, { maxDepth }, 'info');
+
+    let analyzedCount = 0;
+
+    const config: BridgeAnalysisConfig = {
+      maxDepth,
+      frameworkInfo: framework,
+      onProgress: (node, action) => {
+        if (action === 'analysis_complete' || action === 'skipped_max_depth' || 
+            action === 'skipped_system_function' || action === 'skipped_not_found') {
+          analyzedCount++;
+        }
+        
+        setAnalysisProgress({
+          current: node.functionName,
+          count: analyzedCount,
+        });
+      },
+      fetchFileContent: async (path: string) => {
+        if (!repoInfoRef.current) throw new Error('Repo info not available');
+        return fetchFileContentWithCache(repoInfoRef.current.owner, repoInfoRef.current.repo, path);
+      },
+    };
+
+    try {
+      // 使用新的桥接分析函数
+      const rootNode = await bridgedRecursiveAnalyze(
+        entryPoints,
+        config,
+        allFilePathsRef.current,
+        analysisResult.mainLanguages,
+        inputUrl,
+        analysisResult.summary
+      );
+
+      setSubFunctionAnalysis(rootNode);
+      
+      const stats = getAnalysisStats(rootNode);
+      addLog('桥接分析', `桥接分析完成`, {
+        总节点数: stats.totalNodes,
+        已分析: stats.analyzedNodes,
+        已跳过: stats.skippedNodes,
+        错误: stats.errorNodes,
+        最大深度: stats.maxDepthReached,
+      }, 'success');
+      
+      // 开始模块分析
+      setWorkflowStatus('analyzing_modules');
+      setIsAnalyzingModules(true);
+      addLog('模块划分', '开始分析功能模块划分...', null, 'info');
+      
+      try {
+        const functions = extractFunctionsFromTree(rootNode);
+        
+        if (functions.length > 0) {
+          const moduleResult = await analyzeFunctionModules(
+            inputUrl,
+            analysisResult.summary,
+            analysisResult.mainLanguages,
+            analysisResult.techStackTags,
+            functions
+          );
+          
+          setModules(moduleResult.result.modules);
+          setFunctionModuleMap(moduleResult.result.functionModuleMap);
+          
+          addLog('模块划分', `功能模块划分完成`, {
+            模块数量: moduleResult.result.modules.length,
+            模块列表: moduleResult.result.modules.map(m => m.name),
+          }, 'success');
+        }
+      } catch (err: any) {
+        addLog('模块划分', '模块划分失败', { error: err.message }, 'error');
+      } finally {
+        setIsAnalyzingModules(false);
+      }
+      
+      // 保存分析结果
+      if (analysisResult && repoInfoRef.current) {
+        try {
+          const record = {
+            githubUrl: inputUrl,
+            owner: repoInfoRef.current.owner,
+            repo: repoInfoRef.current.repo,
+            summary: analysisResult.summary,
+            mainLanguages: analysisResult.mainLanguages,
+            techStackTags: analysisResult.techStackTags,
+            confirmedEntryFile,
+            filePaths: allFilePathsRef.current,
+            callChainTree: rootNode,
+            modules,
+            functionModuleMap,
+            logs,
+            frameworkInfo,
+            bridgeEntryPoints: entryPoints,
+            isBridged: true,
+            markdownReport: '',
+          };
+          saveProject(record);
+          addLog('保存记录', '分析结果已保存到本地', null, 'success');
+        } catch (e: any) {
+          addLog('保存记录', '保存失败', { error: e.message }, 'error');
+        }
+      }
+      
+      setWorkflowStatus('completed');
+
+    } catch (err: any) {
+      addLog('桥接分析', `桥接分析失败`, { error: err.message }, 'error');
       setWorkflowStatus('error');
     } finally {
       setIsAnalyzingSubFunctions(false);
@@ -1182,6 +1372,48 @@ export const Analysis: React.FC = () => {
                     ))}
                   </div>
                 </div>
+
+                {/* Framework Bridge Info */}
+                {frameworkInfo && (
+                  <div>
+                    <div className="flex items-center text-zinc-400 mb-2">
+                      <Zap size={14} className="mr-1.5 text-purple-400" />
+                      <span className="font-medium">框架检测</span>
+                    </div>
+                    <div className="bg-purple-500/10 border border-purple-500/20 p-3 rounded-lg">
+                      <div className="flex items-center justify-between mb-2">
+                        <span className="text-purple-300 font-medium text-sm">{frameworkInfo.displayName}</span>
+                        {isBridged && (
+                          <span className="px-2 py-0.5 bg-purple-500/20 text-purple-300 rounded text-xs">
+                            桥接模式
+                          </span>
+                        )}
+                      </div>
+                      {isBridged && bridgeEntryPoints.length > 0 && (
+                        <div className="text-xs text-zinc-400">
+                          发现 {bridgeEntryPoints.length} 个业务入口点 (Controller)
+                          <div className="mt-2 flex flex-wrap gap-1">
+                            {bridgeEntryPoints.slice(0, 5).map(ep => (
+                              ep.route && (
+                                <span key={ep.id} className="px-1.5 py-0.5 bg-zinc-700/50 rounded text-[10px] font-mono">
+                                  {ep.route.httpMethod} {ep.route.path}
+                                </span>
+                              )
+                            ))}
+                            {bridgeEntryPoints.length > 5 && (
+                              <span className="text-[10px] text-zinc-500">
+                                +{bridgeEntryPoints.length - 5} 更多
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      )}
+                      <div className="text-[10px] text-zinc-500 mt-2">
+                        置信度: {Math.round(frameworkInfo.confidence * 100)}%
+                      </div>
+                    </div>
+                  </div>
+                )}
 
                 {/* Entry Files */}
                 <div>
