@@ -3,14 +3,26 @@ import { AIAnalysisResult, RecursiveAnalysisNode, FunctionModule } from './ai';
 import { LogEntry } from '../components/ActivityLog';
 
 /**
+ * 项目类型
+ */
+export type ProjectType = 'github' | 'local';
+
+/**
  * 项目分析记录
  */
 export interface ProjectRecord {
   id: string;                    // 唯一标识
-  githubUrl: string;             // GitHub URL
-  owner: string;                 // 仓库所有者
-  repo: string;                  // 仓库名称
+  type: ProjectType;             // 项目类型：github 或 local
   analyzedAt: string;            // 分析时间 ISO 字符串
+  
+  // GitHub 项目字段
+  githubUrl?: string;            // GitHub URL
+  owner?: string;                // 仓库所有者
+  repo?: string;                 // 仓库名称
+  
+  // 本地项目字段
+  localPath?: string;            // 本地路径
+  projectName?: string;          // 项目名称
   
   // 基本信息
   summary: string;               // 项目简介
@@ -73,12 +85,21 @@ export function getProjectById(id: string): ProjectRecord | null {
 }
 
 /**
- * 根据URL获取项目记录（最新的）
+ * 根据URL获取项目记录（最新的）- 用于 GitHub 项目
  */
 export function getProjectByUrl(githubUrl: string): ProjectRecord | null {
   const projects = getAllProjects();
   const normalizedUrl = normalizeGithubUrl(githubUrl);
-  return projects.find(p => normalizeGithubUrl(p.githubUrl) === normalizedUrl) || null;
+  return projects.find(p => p.type === 'github' && normalizeGithubUrl(p.githubUrl || '') === normalizedUrl) || null;
+}
+
+/**
+ * 根据本地路径获取项目记录（最新的）- 用于本地项目
+ */
+export function getProjectByLocalPath(localPath: string): ProjectRecord | null {
+  const projects = getAllProjects();
+  const normalizedPath = localPath.toLowerCase().replace(/\\/g, '/');
+  return projects.find(p => p.type === 'local' && p.localPath?.toLowerCase().replace(/\\/g, '/') === normalizedPath) || null;
 }
 
 /**
@@ -101,9 +122,21 @@ function normalizeGithubUrl(url: string): string {
 export function saveProject(record: Omit<ProjectRecord, 'id' | 'analyzedAt'>): ProjectRecord {
   const projects = getAllProjects();
   
-  // 检查是否已存在相同URL的记录
-  const normalizedUrl = normalizeGithubUrl(record.githubUrl);
-  const existingIndex = projects.findIndex(p => normalizeGithubUrl(p.githubUrl) === normalizedUrl);
+  let existingIndex = -1;
+  
+  if (record.type === 'github' && record.githubUrl) {
+    // GitHub 项目：检查是否已存在相同URL的记录
+    const normalizedUrl = normalizeGithubUrl(record.githubUrl);
+    existingIndex = projects.findIndex(p => 
+      p.type === 'github' && normalizeGithubUrl(p.githubUrl || '') === normalizedUrl
+    );
+  } else if (record.type === 'local' && record.localPath) {
+    // 本地项目：检查是否已存在相同路径的记录
+    const normalizedPath = record.localPath.toLowerCase().replace(/\\/g, '/');
+    existingIndex = projects.findIndex(p => 
+      p.type === 'local' && p.localPath?.toLowerCase().replace(/\\/g, '/') === normalizedPath
+    );
+  }
   
   const newRecord: ProjectRecord = {
     ...record,

@@ -1,6 +1,6 @@
 import React, { useEffect, useState, useRef, useCallback } from 'react';
 import { useSearchParams, useNavigate } from 'react-router-dom';
-import { ArrowLeft, Search, Github, AlertCircle, Loader2, Sparkles, Code2, Layers, FileCode2, CheckCircle, LayoutPanelLeft, Code, GitMerge, BarChart3, Save, History, Trash2, Package, Zap, FolderOpen } from 'lucide-react';
+import { ArrowLeft, Search, Github, AlertCircle, Loader2, Sparkles, Code2, Layers, FileCode2, CheckCircle, LayoutPanelLeft, Code, GitMerge, BarChart3, Save, History, Trash2, Package, Zap, FolderOpen, Settings } from 'lucide-react';
 import { 
   IDataSource, 
   FileNode, 
@@ -44,6 +44,8 @@ import {
   generateMarkdownReport,
   ProjectRecord 
 } from '../lib/storage';
+import { SettingsModal } from '../components/SettingsModal';
+import { AppSettings, getSettings } from '../lib/settings';
 
 // 工作流状态
 type WorkflowStatus = 'idle' | 'loading_tree' | 'analyzing_structure' | 'verifying_entry' | 'analyzing_functions' | 'analyzing_modules' | 'completed' | 'error';
@@ -119,6 +121,10 @@ export const Analysis: React.FC = () => {
   const fileContentCache = useRef<Map<string, string>>(new Map());
   const allFilePathsRef = useRef<string[]>([]);
   const dataSourceRef = useRef<IDataSource | null>(null);
+  
+  // 设置弹窗
+  const [showSettings, setShowSettings] = useState(false);
+  const [currentSettings, setCurrentSettings] = useState<AppSettings>(getSettings());
   
   const addLog = (title: string, message: string, details?: any, type: LogEntry['type'] = 'info') => {
     setLogs(prev => [...prev, {
@@ -564,13 +570,19 @@ export const Analysis: React.FC = () => {
         setIsAnalyzingModules(false);
       }
       
-      // 保存分析结果到本地（仅 GitHub 项目）
-      if (analysisResult && dsMeta?.type === 'github') {
+      // 保存分析结果到本地
+      if (analysisResult) {
         try {
           const record = {
-            githubUrl: inputUrl,
-            owner: dsMeta.owner || '',
-            repo: dsMeta.repo || '',
+            type: dsMeta?.type || 'github',
+            // GitHub 项目字段
+            githubUrl: dsMeta?.type === 'github' ? inputUrl : undefined,
+            owner: dsMeta?.owner,
+            repo: dsMeta?.repo,
+            // 本地项目字段
+            localPath: dsMeta?.type === 'local' ? dsMeta.localPath : undefined,
+            projectName: dsMeta?.type === 'local' ? dsMeta.displayName : undefined,
+            // 公共字段
             summary: analysisResult.summary,
             mainLanguages: analysisResult.mainLanguages,
             techStackTags: analysisResult.techStackTags,
@@ -581,9 +593,9 @@ export const Analysis: React.FC = () => {
             functionModuleMap: currentFunctionModuleMap,
             logs,
             markdownReport: generateMarkdownReport({
-              githubUrl: inputUrl,
-              owner: dsMeta.owner || '',
-              repo: dsMeta.repo || '',
+              githubUrl: dsMeta?.type === 'github' ? inputUrl : '',
+              owner: dsMeta?.owner || '',
+              repo: dsMeta?.repo || '',
               summary: analysisResult.summary,
               mainLanguages: analysisResult.mainLanguages,
               techStackTags: analysisResult.techStackTags,
@@ -1021,12 +1033,18 @@ export const Analysis: React.FC = () => {
 
   // 保存分析结果
   const saveAnalysisResult = useCallback(() => {
-    if (!aiAnalysis || dsMeta?.type !== 'github') return;
+    if (!aiAnalysis || !dsMeta) return;
     
     const record = {
-      githubUrl: inputUrl,
-      owner: dsMeta.owner || '',
-      repo: dsMeta.repo || '',
+      type: dsMeta.type,
+      // GitHub 项目字段
+      githubUrl: dsMeta.type === 'github' ? inputUrl : undefined,
+      owner: dsMeta.owner,
+      repo: dsMeta.repo,
+      // 本地项目字段
+      localPath: dsMeta.type === 'local' ? dsMeta.localPath : undefined,
+      projectName: dsMeta.type === 'local' ? dsMeta.displayName : undefined,
+      // 公共字段
       summary: aiAnalysis.summary,
       mainLanguages: aiAnalysis.mainLanguages,
       techStackTags: aiAnalysis.techStackTags,
@@ -1037,7 +1055,7 @@ export const Analysis: React.FC = () => {
       functionModuleMap,
       logs,
       markdownReport: generateMarkdownReport({
-        githubUrl: inputUrl,
+        githubUrl: dsMeta.type === 'github' ? inputUrl : '',
         owner: dsMeta.owner || '',
         repo: dsMeta.repo || '',
         summary: aiAnalysis.summary,
@@ -1123,6 +1141,14 @@ export const Analysis: React.FC = () => {
           >
             <GitMerge size={16} className="mr-1.5" />
             全景图
+          </button>
+          <button 
+            onClick={() => setShowSettings(true)} 
+            className="flex items-center px-3 py-1.5 rounded-md transition-colors text-zinc-500 hover:text-zinc-300 hover:bg-zinc-800"
+            title="设置"
+          >
+            <Settings size={16} className="mr-1.5" />
+            设置
           </button>
         </div>
       </header>
@@ -1527,6 +1553,13 @@ export const Analysis: React.FC = () => {
         )}
 
       </div>
+      
+      {/* Settings Modal */}
+      <SettingsModal
+        isOpen={showSettings}
+        onClose={() => setShowSettings(false)}
+        onSettingsChange={(settings) => setCurrentSettings(settings)}
+      />
     </div>
   );
 };

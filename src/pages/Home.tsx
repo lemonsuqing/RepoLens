@@ -1,9 +1,11 @@
 import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Github, Search, AlertCircle, History, Trash2, Clock, Code2, FolderOpen, Loader2, Server, CheckCircle, XCircle } from 'lucide-react';
+import { Github, Search, AlertCircle, History, Trash2, Clock, Code2, FolderOpen, Loader2, Server, CheckCircle, XCircle, Settings } from 'lucide-react';
 import { parseGithubUrl } from '../lib/datasource';
 import { LocalServerAPI, serializeDataSourceConfig } from '../lib/datasource';
 import { getAllProjects, deleteProject, ProjectRecord } from '../lib/storage';
+import { SettingsModal } from '../components/SettingsModal';
+import { AppSettings, getSettings } from '../lib/settings';
 
 type AnalysisMode = 'github' | 'local';
 
@@ -18,6 +20,9 @@ export const Home: React.FC = () => {
   const [isServerRunning, setIsServerRunning] = useState<boolean | null>(null);
   const [isConnecting, setIsConnecting] = useState(false);
   const [isSelectingFolder, setIsSelectingFolder] = useState(false);
+  
+  // 设置弹窗
+  const [showSettings, setShowSettings] = useState(false);
   
   const navigate = useNavigate();
 
@@ -137,12 +142,24 @@ export const Home: React.FC = () => {
   };
 
   const handleLoadHistory = (record: ProjectRecord) => {
-    // 历史记录只支持 GitHub 项目
-    const config = serializeDataSourceConfig({
-      type: 'github',
-      githubUrl: record.githubUrl,
-    });
-    navigate(`/analyze?ds=${config}&fromHistory=true`);
+    if (record.type === 'local') {
+      // 本地项目：需要重新连接本地服务
+      navigate(`/analyze?ds=${encodeURIComponent(JSON.stringify({
+        type: 'local',
+        localPath: record.localPath,
+        projectName: record.projectName,
+        fromHistory: 'true',
+      }))}`);
+    } else {
+      // GitHub 项目
+      const config = serializeDataSourceConfig({
+        type: 'github',
+        githubUrl: record.githubUrl,
+        owner: record.owner,
+        repo: record.repo,
+      });
+      navigate(`/analyze?ds=${config}&fromHistory=true`);
+    }
   };
 
   const handleDeleteHistory = (e: React.MouseEvent, id: string) => {
@@ -168,6 +185,17 @@ export const Home: React.FC = () => {
 
   return (
     <div className="min-h-screen bg-zinc-950 text-zinc-100 flex flex-col items-center p-6">
+      {/* 设置按钮 - 右上角 */}
+      <div className="fixed top-4 right-4 z-10">
+        <button
+          onClick={() => setShowSettings(true)}
+          className="p-2.5 bg-zinc-900 border border-zinc-800 rounded-lg text-zinc-400 hover:text-white hover:bg-zinc-800 transition-colors"
+          title="设置"
+        >
+          <Settings size={20} />
+        </button>
+      </div>
+      
       <div className="max-w-3xl w-full space-y-8 text-center">
         {/* Logo & Title */}
         <div className="flex flex-col items-center justify-center space-y-4 pt-8">
@@ -325,8 +353,8 @@ export const Home: React.FC = () => {
           </div>
         )}
 
-        {/* History Records (GitHub only) */}
-        {mode === 'github' && historyRecords.length > 0 && (
+        {/* History Records */}
+        {historyRecords.length > 0 && (
           <div className="mt-16 text-left">
             <div className="flex items-center space-x-2 mb-4">
               <History size={18} className="text-zinc-400" />
@@ -345,10 +373,21 @@ export const Home: React.FC = () => {
                     <div className="flex-1 min-w-0">
                       {/* Project Name */}
                       <div className="flex items-center space-x-2 mb-2">
-                        <Github size={16} className="text-zinc-400 shrink-0" />
+                        {record.type === 'local' ? (
+                          <FolderOpen size={16} className="text-emerald-400 shrink-0" />
+                        ) : (
+                          <Github size={16} className="text-zinc-400 shrink-0" />
+                        )}
                         <span className="font-semibold text-zinc-100 truncate">
-                          {record.owner}/{record.repo}
+                          {record.type === 'local' 
+                            ? record.projectName 
+                            : `${record.owner}/${record.repo}`}
                         </span>
+                        {record.type === 'local' && (
+                          <span className="px-2 py-0.5 bg-emerald-500/10 text-emerald-400 text-xs rounded-full border border-emerald-500/20">
+                            本地
+                          </span>
+                        )}
                       </div>
                       
                       {/* Summary */}
@@ -440,6 +479,12 @@ export const Home: React.FC = () => {
           </div>
         </div>
       </div>
+      
+      {/* Settings Modal */}
+      <SettingsModal
+        isOpen={showSettings}
+        onClose={() => setShowSettings(false)}
+      />
     </div>
   );
 };

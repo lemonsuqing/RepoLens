@@ -252,6 +252,19 @@ export async function recursiveAnalyze(
       allFilePaths
     );
 
+    // 检测是否是 AI 响应解析失败
+    const isParseFailed = analysisResult.result.entryFunction.description === 'AI 响应解析失败' ||
+                          analysisResult.result.entryFunction.description.includes('解析失败');
+    
+    if (isParseFailed) {
+      node.description = 'AI 响应解析失败，请查看控制台了解详情';
+      node.status = 'error';
+      node.statusReason = 'AI 返回的 JSON 格式无法解析，可能是响应被截断或格式错误';
+      config.onProgress?.(node, 'error');
+      console.warn('AI 响应解析失败，原始响应:', analysisResult.rawResponse?.substring(0, 500));
+      return node;
+    }
+
     node.description = analysisResult.result.entryFunction.description;
     node.status = 'completed';
     config.onProgress?.(node, 'analysis_complete');
@@ -468,6 +481,19 @@ async function analyzeBridgeEntryPoint(
       functionContent,
       allFilePaths
     );
+
+    // 检测是否是 AI 响应解析失败
+    const isParseFailed = analysisResult.result.entryFunction.description === 'AI 响应解析失败' ||
+                          analysisResult.result.entryFunction.description.includes('解析失败');
+    
+    if (isParseFailed) {
+      entryNode.description = 'AI 响应解析失败，请查看控制台了解详情';
+      entryNode.status = 'error';
+      entryNode.statusReason = 'AI 返回的 JSON 格式无法解析，可能是响应被截断或格式错误';
+      config.onProgress?.(entryNode, 'error');
+      console.warn('AI 响应解析失败，原始响应:', analysisResult.rawResponse?.substring(0, 500));
+      return entryNode;
+    }
 
     entryNode.description = analysisResult.result.entryFunction.description || entryNode.description;
     entryNode.status = 'completed';

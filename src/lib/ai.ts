@@ -3,6 +3,9 @@ import OpenAI from 'openai';
 // 导入框架桥接模块（确保桥接器被注册）
 import './bridges';
 
+// 导入设置模块
+import { getSettings, AppSettings, hasApiKey } from './settings';
+
 // 导出框架桥接相关的类型和函数（不导出 RouteInfo 和 HttpMethod，因为在此文件中已定义）
 export type { FrameworkType, FrameworkInfo, BusinessEntryPoint, BridgeAnalysisResult } from './frameworkBridge';
 export { 
@@ -13,15 +16,107 @@ export {
   getFrameworkDisplayInfo 
 } from './frameworkBridge';
 
-// Initialize the OpenAI client with custom base URL for LongCat
-const client = new OpenAI({
-  apiKey: process.env.OPENAI_API_KEY,
-  baseURL: process.env.OPENAI_BASE_URL || 'https://api.longcat.chat/openai',
-  dangerouslyAllowBrowser: true,
-});
+// 获取 OpenAI 客户端（延迟初始化，每次调用时获取最新设置）
+let cachedClient: OpenAI | null = null;
+let lastSettings: { apiKey: string; baseURL: string } | null = null;
 
-const MODEL = process.env.OPENAI_MODEL || 'LongCat-Flash-Chat';
-const MAX_RECURSION_DEPTH = parseInt(process.env.MAX_RECURSION_DEPTH || '2', 10);
+function getOpenAIClient(): OpenAI {
+  const settings = getSettings();
+  const currentConfig = { 
+    apiKey: settings.aiApiKey, 
+    baseURL: settings.aiBaseUrl 
+  };
+  
+  // 如果配置变化，重新创建客户端
+  if (!cachedClient || !lastSettings || 
+      lastSettings.apiKey !== currentConfig.apiKey || 
+      lastSettings.baseURL !== currentConfig.baseURL) {
+    cachedClient = new OpenAI({
+      apiKey: currentConfig.apiKey || '',
+      baseURL: currentConfig.baseURL || 'https://api.longcat.chat/openai',
+      dangerouslyAllowBrowser: true,
+    });
+    lastSettings = currentConfig;
+  }
+  
+  return cachedClient;
+}
+
+/**
+ * 检查 API Key 是否已配置
+ */
+export function checkApiKeyConfigured(): { configured: boolean; message: string } {
+  const settings = getSettings();
+  
+  if (!settings.aiApiKey || settings.aiApiKey.trim() === '') {
+    return {
+      configured: false,
+      message: '未配置 AI API Key。请点击右上角"设置"按钮配置 API Key。',
+    };
+  }
+  
+  return { configured: true, message: '' };
+}
+
+// 获取当前模型名称
+function getModel(): string {
+  const settings = getSettings();
+  return settings.aiModel || 'LongCat-Flash-Chat';
+}
+
+// 获取最大递归深度
+function getMaxRecursionDepthFromSettings(): number {
+  const settings = getSettings();
+  return settings.maxRecursionDepth || 2;
+}
+
+// 为了向后兼容，保留原有的导出函数
+export function getMaxRecursionDepth(): number {
+  return getMaxRecursionDepthFromSettings();
+}
+
+/**
+ * 处理 API 调用错误，提供更友好的错误信息
+ */
+function handleApiError(error: any, context: string): never {
+  console.error(`AI API Error in ${context}:`, error);
+  
+  // 处理 401 认证错误
+  if (error?.status === 401 || error?.error?.status === 401 || 
+      error?.message?.includes('401') || error?.message?.includes('Bearer')) {
+    throw new Error('API Key 无效或未配置。请检查设置中的 API Key 是否正确。');
+  }
+  
+  // 处理 403 权限错误
+  if (error?.status === 403 || error?.error?.status === 403) {
+    throw new Error('API 访问被拒绝。请检查 API Key 是否有正确的权限。');
+  }
+  
+  // 处理 429 限流错误
+  if (error?.status === 429 || error?.error?.status === 429) {
+    throw new Error('API 请求频率超限，请稍后重试。');
+  }
+  
+  // 处理网络错误
+  if (error?.code === 'ECONNREFUSED' || error?.code === 'ENOTFOUND' || 
+      error?.message?.includes('fetch failed') || error?.message?.includes('network')) {
+    throw new Error('网络连接失败，请检查网络或 API Base URL 是否正确。');
+  }
+  
+  // 其他错误
+  throw new Error(error?.message || `AI 分析失败: ${context}`);
+}
+
+/**
+ * 安全执行 API 调用
+ */
+async function safeApiCall<T>(apiCall: () => Promise<T>, context: string): Promise<T> {
+  try {
+    return await apiCall();
+  } catch (error: any) {
+    handleApiError(error, context);
+  }
+}
 
 // ============ AI 调用统计 ============
 export interface AIStatistics {
@@ -160,9 +255,12 @@ function parseJsonRobust<T>(text: string): { success: boolean; data: T | null; e
     return { success: false, data: null, error: 'Empty or invalid input' };
   }
 
+  // 预处理：移除 BOM 和不可见字符
+  let processedText = text.replace(/^\uFEFF/, '').trim();
+
   // 策略1: 直接解析
   try {
-    return { success: true, data: JSON.parse(text) as T };
+    return { success: true, data: JSON.parse(processedText) as T };
   } catch (e) {
     // 继续尝试其他策略
   }
@@ -174,7 +272,7 @@ function parseJsonRobust<T>(text: string): { success: boolean; data: T | null; e
   ];
   
   for (const pattern of codeBlockPatterns) {
-    const match = text.match(pattern);
+    const match = processedText.match(pattern);
     if (match && match[1]) {
       try {
         return { success: true, data: JSON.parse(match[1].trim()) as T };
@@ -193,7 +291,7 @@ function parseJsonRobust<T>(text: string): { success: boolean; data: T | null; e
   ];
   
   for (const pattern of jsonPatterns) {
-    const matches = text.match(new RegExp(pattern.source, 'g'));
+    const matches = processedText.match(new RegExp(pattern.source, 'g'));
     if (matches) {
       // 从后往前尝试，因为最后一个可能是最完整的
       for (let i = matches.length - 1; i >= 0; i--) {
@@ -208,7 +306,7 @@ function parseJsonRobust<T>(text: string): { success: boolean; data: T | null; e
   }
 
   // 策略4: 修复常见的 JSON 格式问题
-  let cleanedText = text;
+  let cleanedText = processedText;
   
   // 移除 JSON 前后的文字说明
   const jsonStart = cleanedText.indexOf('{');
@@ -230,16 +328,117 @@ function parseJsonRobust<T>(text: string): { success: boolean; data: T | null; e
   try {
     return { success: true, data: JSON.parse(cleanedText) as T };
   } catch (e) {
-    // 最终失败
+    // 继续尝试修复截断的 JSON
   }
 
-  // 策略5: 使用正则提取关键字段（最后手段）
+  // 策略5: 尝试修复截断的 JSON（常见于 AI 响应被截断）
+  // 检查是否是截断的 JSON（以 { 开头但没有正确闭合）
+  if (cleanedText.startsWith('{') && !cleanedText.endsWith('}')) {
+    // 尝试补全 JSON
+    const repairAttempts = repairTruncatedJson(cleanedText);
+    for (const attempt of repairAttempts) {
+      try {
+        return { success: true, data: JSON.parse(attempt) as T };
+      } catch (e) {
+        continue;
+      }
+    }
+  }
+
+  // 策略6: 使用正则提取关键字段（最后手段）
   // 这个策略在 JSON 完全无法解析时，尝试提取关键信息
   return { 
     success: false, 
     data: null, 
     error: 'Failed to parse JSON after all recovery attempts' 
   };
+}
+
+/**
+ * 尝试修复截断的 JSON
+ */
+function repairTruncatedJson(json: string): string[] {
+  const attempts: string[] = [];
+  
+  // 计算未闭合的括号数量
+  let braceCount = 0;
+  let bracketCount = 0;
+  let inString = false;
+  let escapeNext = false;
+  
+  for (let i = 0; i < json.length; i++) {
+    const char = json[i];
+    
+    if (escapeNext) {
+      escapeNext = false;
+      continue;
+    }
+    
+    if (char === '\\') {
+      escapeNext = true;
+      continue;
+    }
+    
+    if (char === '"' && !escapeNext) {
+      inString = !inString;
+      continue;
+    }
+    
+    if (!inString) {
+      if (char === '{') braceCount++;
+      else if (char === '}') braceCount--;
+      else if (char === '[') bracketCount++;
+      else if (char === ']') bracketCount--;
+    }
+  }
+  
+  // 尝试1: 简单地闭合所有未闭合的括号
+  let repaired = json;
+  
+  // 如果在字符串中被截断，先闭合字符串
+  if (inString) {
+    repaired += '"';
+  }
+  
+  // 移除尾部逗号后闭合
+  repaired = repaired.replace(/,\s*$/, '');
+  
+  // 闭合括号
+  for (let i = 0; i < bracketCount; i++) {
+    repaired += ']';
+  }
+  for (let i = 0; i < braceCount; i++) {
+    repaired += '}';
+  }
+  
+  attempts.push(repaired);
+  
+  // 尝试2: 找到最后一个完整的键值对，截断后面的内容
+  const lastCompleteMatch = json.lastIndexOf('",');
+  if (lastCompleteMatch > 0) {
+    let truncated = json.substring(0, lastCompleteMatch + 1);
+    // 重新计算需要闭合的括号
+    let bc = 0, brc = 0, is = false, en = false;
+    for (let i = 0; i < truncated.length; i++) {
+      const c = truncated[i];
+      if (en) { en = false; continue; }
+      if (c === '\\') { en = true; continue; }
+      if (c === '"') { is = !is; continue; }
+      if (!is) {
+        if (c === '{') bc++;
+        else if (c === '}') bc--;
+        else if (c === '[') brc++;
+        else if (c === ']') brc--;
+      }
+    }
+    if (is) truncated += '"';
+    truncated = truncated.replace(/,\s*$/, '');
+    for (let i = 0; i < brc; i++) truncated += ']';
+    for (let i = 0; i < bc; i++) truncated += '}';
+    attempts.push(truncated);
+  }
+  
+  return attempts;
 }
 
 /**
@@ -258,7 +457,16 @@ function safeParseAIResponse<T>(
   
   // 解析失败，记录错误并返回默认值
   console.warn(`JSON parsing failed${context ? ` in ${context}` : ''}:`, result.error);
-  console.warn('Original response:', text.substring(0, 500));
+  console.warn('Original response (first 1000 chars):', text.substring(0, 1000));
+  
+  // 尝试记录响应的一些特征信息
+  console.warn('Response stats:', {
+    length: text.length,
+    firstChar: text.charAt(0),
+    lastChar: text.charAt(text.length - 1),
+    hasBraces: text.includes('{') && text.includes('}'),
+    hasBrackets: text.includes('[') && text.includes(']'),
+  });
   
   return defaultValue;
 }
@@ -277,6 +485,12 @@ export interface AIAnalysisResponse {
 }
 
 export async function analyzeRepoFiles(filePaths: string[]): Promise<AIAnalysisResponse> {
+  // 检查 API Key 是否配置
+  const apiKeyCheck = checkApiKeyConfigured();
+  if (!apiKeyCheck.configured) {
+    throw new Error(apiKeyCheck.message);
+  }
+  
   const prompt = `Analyze the following list of file paths from a GitHub repository.
 Identify the main programming languages, the technology stack (frameworks, libraries, tools), and potential main entry files (e.g., index.js, main.go, App.tsx, etc.).
 Provide a brief 1-2 sentence summary of what this project likely does based on the file names.
@@ -295,7 +509,7 @@ Respond with a JSON object in this exact format:
 `;
 
   const requestConfig = {
-    model: MODEL,
+    model: getModel(),
     messages: [
       {
         role: 'system' as const,
@@ -309,7 +523,7 @@ Respond with a JSON object in this exact format:
     response_format: { type: 'json_object' as const }
   };
 
-  const response = await client.chat.completions.create(requestConfig);
+  const response = await getOpenAIClient().chat.completions.create(requestConfig);
 
   const text = response.choices[0]?.message?.content;
   if (!text) throw new Error("No response from AI");
@@ -385,7 +599,7 @@ Respond with a JSON object in this exact format:
 `;
 
   const requestConfig = {
-    model: MODEL,
+    model: getModel(),
     messages: [
       {
         role: 'system' as const,
@@ -399,7 +613,7 @@ Respond with a JSON object in this exact format:
     response_format: { type: 'json_object' as const }
   };
 
-  const response = await client.chat.completions.create(requestConfig);
+  const response = await getOpenAIClient().chat.completions.create(requestConfig);
 
   const text = response.choices[0]?.message?.content;
   if (!text) throw new Error("No response from AI");
@@ -504,7 +718,7 @@ Respond with a JSON object in this exact format:
 `;
 
   const requestConfig = {
-    model: MODEL,
+    model: getModel(),
     messages: [
       {
         role: 'system' as const,
@@ -518,7 +732,7 @@ Respond with a JSON object in this exact format:
     response_format: { type: 'json_object' as const }
   };
 
-  const response = await client.chat.completions.create(requestConfig);
+  const response = await getOpenAIClient().chat.completions.create(requestConfig);
 
   const text = response.choices[0]?.message?.content;
   if (!text) throw new Error("No response from AI");
@@ -692,7 +906,7 @@ Respond with a JSON object in this exact format:
 `;
 
   const requestConfig = {
-    model: MODEL,
+    model: getModel(),
     messages: [
       {
         role: 'system' as const,
@@ -706,7 +920,7 @@ Respond with a JSON object in this exact format:
     response_format: { type: 'json_object' as const }
   };
 
-  const response = await client.chat.completions.create(requestConfig);
+  const response = await getOpenAIClient().chat.completions.create(requestConfig);
 
   const text = response.choices[0]?.message?.content;
   if (!text) throw new Error("No response from AI");
@@ -775,7 +989,7 @@ Respond with a JSON object:
 `;
 
   const requestConfig = {
-    model: MODEL,
+    model: getModel(),
     messages: [
       {
         role: 'system' as const,
@@ -790,7 +1004,7 @@ Respond with a JSON object:
   };
 
   try {
-    const response = await client.chat.completions.create(requestConfig);
+    const response = await getOpenAIClient().chat.completions.create(requestConfig);
     const text = response.choices[0]?.message?.content;
     if (!text) return null;
     
@@ -1041,13 +1255,6 @@ export function isSystemFunction(functionName: string): boolean {
 }
 
 /**
- * 获取最大递归深度
- */
-export function getMaxRecursionDepth(): number {
-  return MAX_RECURSION_DEPTH;
-}
-
-/**
  * 递归分析配置
  */
 export interface RecursiveAnalysisConfig {
@@ -1180,7 +1387,7 @@ Note:
 `;
 
   const requestConfig = {
-    model: MODEL,
+    model: getModel(),
     messages: [
       {
         role: 'system' as const,
@@ -1194,7 +1401,7 @@ Note:
     response_format: { type: 'json_object' as const }
   };
 
-  const response = await client.chat.completions.create(requestConfig);
+  const response = await getOpenAIClient().chat.completions.create(requestConfig);
 
   const text = response.choices[0]?.message?.content;
   if (!text) throw new Error("No response from AI");

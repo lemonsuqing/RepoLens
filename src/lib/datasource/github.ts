@@ -10,6 +10,7 @@ import {
   SearchOptions,
   SearchResult 
 } from './types';
+import { getSettings } from '../settings';
 
 /**
  * GitHub 数据源配置
@@ -21,9 +22,16 @@ export interface GitHubDataSourceConfig {
 }
 
 /**
- * 获取 GitHub Token（如果配置了的话）
+ * 获取 GitHub Token（优先使用设置中的值，其次环境变量）
  */
 function getGithubToken(): string | null {
+  // 优先从设置中获取
+  const settings = getSettings();
+  if (settings.githubToken) {
+    return settings.githubToken;
+  }
+  
+  // 其次从环境变量获取
   return import.meta.env.VITE_GITHUB_TOKEN || null;
 }
 
