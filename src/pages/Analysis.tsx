@@ -1,7 +1,14 @@
 import React, { useEffect, useState, useRef, useCallback } from 'react';
 import { useSearchParams, useNavigate } from 'react-router-dom';
-import { ArrowLeft, Search, Github, AlertCircle, Loader2, Sparkles, Code2, Layers, FileCode2, CheckCircle, LayoutPanelLeft, Code, GitMerge, BarChart3, Save, History, Trash2, Package, Zap } from 'lucide-react';
-import { parseGithubUrl, fetchRepoTree, fetchFileContent, FileNode } from '../lib/github';
+import { ArrowLeft, Search, Github, AlertCircle, Loader2, Sparkles, Code2, Layers, FileCode2, CheckCircle, LayoutPanelLeft, Code, GitMerge, BarChart3, Save, History, Trash2, Package, Zap, FolderOpen } from 'lucide-react';
+import { 
+  IDataSource, 
+  FileNode, 
+  DataSourceMeta,
+  GitHubDataSource,
+  LocalDataSource,
+  restoreDataSource,
+} from '../lib/datasource';
 import { FileTree } from '../components/FileTree';
 import { CodeViewer } from '../components/CodeViewer';
 import { 
@@ -55,9 +62,13 @@ const WORKFLOW_STATUS_LABELS: Record<WorkflowStatus, string> = {
 export const Analysis: React.FC = () => {
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
-  const urlParam = searchParams.get('url') || '';
+  const dsParam = searchParams.get('ds') || '';
 
-  const [inputUrl, setInputUrl] = useState(urlParam);
+  // 数据源
+  const [dataSource, setDataSource] = useState<IDataSource | null>(null);
+  const [dsMeta, setDsMeta] = useState<DataSourceMeta | null>(null);
+  
+  const [inputUrl, setInputUrl] = useState('');
   const [nodes, setNodes] = useState<FileNode[]>([]);
   const [isLoadingTree, setIsLoadingTree] = useState(false);
   const [treeError, setTreeError] = useState('');
@@ -100,89 +111,15 @@ export const Analysis: React.FC = () => {
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [aiStats, setAiStats] = useState<AIStats>({ totalCalls: 0, totalInputTokens: 0, totalOutputTokens: 0 });
   const [cacheHits, setCacheHits] = useState(0);
-  const initializedUrl = useRef<string | null>(null);
+  const initializedDs = useRef<string | null>(null);
   const [isLoadingFromHistory, setIsLoadingFromHistory] = useState(false);
   const [historyRecord, setHistoryRecord] = useState<ProjectRecord | null>(null);
   
   // 缓存文件内容
   const fileContentCache = useRef<Map<string, string>>(new Map());
   const allFilePathsRef = useRef<string[]>([]);
-  const repoInfoRef = useRef<{owner: string, repo: string} | null>(null);
+  const dataSourceRef = useRef<IDataSource | null>(null);
   
-  // 保存分析结果到 LocalStorage
-  const saveAnalysisResult = useCallback(() => {
-    if (!repoInfoRef.current || !aiAnalysis) return;
-    
-    const record = {
-      githubUrl: inputUrl,
-      owner: repoInfoRef.current.owner,
-      repo: repoInfoRef.current.repo,
-      summary: aiAnalysis.summary,
-      mainLanguages: aiAnalysis.mainLanguages,
-      techStackTags: aiAnalysis.techStackTags,
-      confirmedEntryFile,
-      filePaths: allFilePathsRef.current,
-      callChainTree: subFunctionAnalysis,
-      modules,
-      functionModuleMap,
-      logs,
-      markdownReport: generateMarkdownReport({
-        githubUrl: inputUrl,
-        owner: repoInfoRef.current.owner,
-        repo: repoInfoRef.current.repo,
-        summary: aiAnalysis.summary,
-        mainLanguages: aiAnalysis.mainLanguages,
-        techStackTags: aiAnalysis.techStackTags,
-        confirmedEntryFile,
-        filePaths: allFilePathsRef.current,
-        callChainTree: subFunctionAnalysis,
-        modules,
-        functionModuleMap,
-        logs,
-      }),
-    };
-    
-    saveProject(record);
-    addLog('保存记录', '分析结果已保存到本地', null, 'success');
-  }, [aiAnalysis, confirmedEntryFile, subFunctionAnalysis, modules, functionModuleMap, logs, inputUrl]);
-  
-  // 从历史记录加载分析结果
-  const loadFromHistory = useCallback((record: ProjectRecord) => {
-    setIsLoadingFromHistory(true);
-    setHistoryRecord(record);
-    
-    // 恢复状态
-    setAiAnalysis({
-      mainLanguages: record.mainLanguages,
-      techStackTags: record.techStackTags,
-      potentialEntryFiles: [],
-      summary: record.summary,
-    });
-    setConfirmedEntryFile(record.confirmedEntryFile);
-    setSubFunctionAnalysis(record.callChainTree);
-    setLogs(record.logs);
-    allFilePathsRef.current = record.filePaths;
-    
-    // 恢复模块信息
-    if (record.modules) {
-      setModules(record.modules);
-    }
-    if (record.functionModuleMap) {
-      setFunctionModuleMap(record.functionModuleMap);
-    }
-    
-    // 设置工作流状态为完成
-    setWorkflowStatus('completed');
-    
-    addLog('历史加载', '已从本地记录加载分析结果', { 
-      analyzedAt: record.analyzedAt,
-      languages: record.mainLanguages,
-      modulesCount: record.modules?.length || 0,
-    }, 'success');
-    
-    setIsLoadingFromHistory(false);
-  }, []);
-
   const addLog = (title: string, message: string, details?: any, type: LogEntry['type'] = 'info') => {
     setLogs(prev => [...prev, {
       id: Math.random().toString(36).substring(2, 9),
@@ -194,42 +131,84 @@ export const Analysis: React.FC = () => {
     }]);
   };
 
+  // 从数据源获取文件内容（带缓存）
+  const fetchFileContentWithCache = async (path: string): Promise<string> => {
+    const cacheKey = path;
+    if (fileContentCache.current.has(cacheKey)) {
+      return fileContentCache.current.get(cacheKey)!;
+    }
+    
+    const ds = dataSourceRef.current;
+    if (!ds) {
+      throw new Error('数据源未初始化');
+    }
+    
+    const content = await ds.fetchFileContent(path);
+    fileContentCache.current.set(cacheKey, content);
+    return content;
+  };
+
   useEffect(() => {
-    if (urlParam && urlParam !== initializedUrl.current) {
-      initializedUrl.current = urlParam;
-      setInputUrl(urlParam);
+    if (dsParam && dsParam !== initializedDs.current) {
+      initializedDs.current = dsParam;
+      initDataSource(dsParam);
+    }
+  }, [dsParam]);
+
+  const initDataSource = async (serializedDs: string) => {
+    try {
+      // 尝试解析数据源配置
+      let ds: IDataSource | null = null;
       
-      // 检查是否需要从历史记录加载
-      const loadFromHistoryParam = searchParams.get('fromHistory');
-      if (loadFromHistoryParam === 'true') {
-        const record = getProjectByUrl(urlParam);
-        if (record) {
-          // 先加载文件树
-          const repoInfo = parseGithubUrl(urlParam);
-          if (repoInfo) {
-            repoInfoRef.current = repoInfo;
-            setIsLoadingTree(true);
-            fetchRepoTree(repoInfo.owner, repoInfo.repo)
-              .then(tree => {
-                setNodes(tree);
-                loadFromHistory(record);
-              })
-              .catch(err => {
-                setTreeError(err.message || 'Failed to load repository');
-              })
-              .finally(() => {
-                setIsLoadingTree(false);
-              });
-            return;
+      try {
+        const config = JSON.parse(decodeURIComponent(serializedDs));
+        
+        if (config.type === 'github') {
+          ds = new GitHubDataSource({
+            owner: config.owner,
+            repo: config.repo,
+            githubUrl: config.githubUrl,
+          });
+          setInputUrl(config.githubUrl);
+        } else if (config.type === 'local') {
+          ds = new LocalDataSource({
+            sessionId: config.sessionId,
+            projectName: config.projectName,
+            basePath: config.basePath,
+          });
+          setInputUrl(config.basePath);
+          
+          // 检查是否需要从历史记录加载（本地项目暂不支持历史记录）
+          const fromHistory = searchParams.get('fromHistory');
+          if (fromHistory === 'true') {
+            addLog('提示', '本地项目暂不支持从历史记录加载', null, 'info');
           }
         }
+      } catch (e) {
+        console.error('Failed to parse data source config:', e);
+        setTreeError('无效的数据源配置');
+        return;
       }
       
-      loadRepo(urlParam);
+      if (!ds) {
+        setTreeError('无法创建数据源');
+        return;
+      }
+      
+      dataSourceRef.current = ds;
+      setDataSource(ds);
+      setDsMeta(ds.getMeta());
+      
+      // 加载文件树
+      await loadTree(ds);
+      
+    } catch (error: any) {
+      console.error('Init data source error:', error);
+      setTreeError(error.message || '初始化数据源失败');
     }
-  }, [urlParam, searchParams]);
+  };
 
-  const loadRepo = async (url: string) => {
+  const loadTree = async (ds: IDataSource) => {
     setTreeError('');
     setNodes([]);
     setSelectedFile(null);
@@ -241,45 +220,35 @@ export const Analysis: React.FC = () => {
     setHistoryRecord(null);
     fileContentCache.current.clear();
 
-    addLog('GitHub 校验', '正在校验 URL...', { url }, 'info');
-    const repoInfo = parseGithubUrl(url);
-    if (!repoInfo) {
-      setTreeError('Invalid GitHub URL');
-      addLog('GitHub 校验', 'URL 格式无效', { url }, 'error');
-      return;
-    }
-    repoInfoRef.current = repoInfo;
-    addLog('GitHub 校验', 'URL 校验通过', repoInfo, 'success');
+    const meta = ds.getMeta();
+    addLog('数据源', `正在连接: ${meta.displayName}`, { type: meta.type }, 'info');
 
     setIsLoadingTree(true);
-    addLog('获取仓库', '正在获取文件树...', { owner: repoInfo.owner, repo: repoInfo.repo }, 'info');
+    setWorkflowStatus('loading_tree');
+    
     try {
-      const tree = await fetchRepoTree(repoInfo.owner, repoInfo.repo);
+      const tree = await ds.fetchTree();
       setNodes(tree);
-      addLog('获取仓库', '成功获取文件树', null, 'success');
-      analyzeTree(tree, repoInfo);
+      addLog('数据源', '成功获取文件树', null, 'success');
+      
+      // 获取所有文件路径
+      const paths = await ds.getAllFilePaths();
+      allFilePathsRef.current = paths;
+      
+      // 开始分析
+      analyzeTree(tree, ds, paths);
     } catch (err: any) {
       setTreeError(err.message || 'Failed to load repository');
-      addLog('获取仓库', '获取文件树失败', { error: err.message }, 'error');
+      addLog('数据源', '获取文件树失败', { error: err.message }, 'error');
+      setWorkflowStatus('error');
     } finally {
       setIsLoadingTree(false);
     }
   };
 
-  const analyzeTree = async (tree: FileNode[], repoInfo: any) => {
-    const extractPathsLocal = (nodes: FileNode[], paths: string[] = []): string[] => {
-      for (const node of nodes) {
-        if (node.type === 'blob') {
-          paths.push(node.path);
-        } else if (node.children) {
-          extractPathsLocal(node.children, paths);
-        }
-      }
-      return paths;
-    };
-
-    const allPaths = extractPathsLocal(tree);
-    allFilePathsRef.current = allPaths;
+  const analyzeTree = async (tree: FileNode[], ds: IDataSource, allPaths: string[]) => {
+    const meta = ds.getMeta();
+    
     addLog('文件过滤', '已提取所有文件路径', { totalFiles: allPaths.length }, 'info');
 
     const codeExtensions = ['.js', '.jsx', '.ts', '.tsx', '.py', '.go', '.java', '.c', '.cpp', '.h', '.hpp', '.cs', '.rs', '.rb', '.php', '.swift', '.kt', '.json', '.yml', '.yaml', '.toml', '.xml', '.gradle', '.sql', '.sh', '.bat', '.ps1', '.html', '.css', '.scss', '.less', '.vue', '.svelte'];
@@ -290,19 +259,21 @@ export const Analysis: React.FC = () => {
       return codeExtensions.some(ext => lower.endsWith(ext));
     });
 
-    addLog('文件过滤', '已过滤出代码文件', { totalCodeFiles: codeFiles.length, files: codeFiles }, 'success');
+    addLog('文件过滤', '已过滤出代码文件', { totalCodeFiles: codeFiles.length }, 'success');
 
     const filesToAnalyze = codeFiles.slice(0, 1000);
 
     if (filesToAnalyze.length === 0) {
       setAiError('未找到代码文件。');
       addLog('AI 分析', '未找到代码文件', null, 'error');
+      setWorkflowStatus('error');
       return;
     }
 
     setIsAnalyzing(true);
     setAiError('');
     setAiAnalysis(null);
+    setWorkflowStatus('analyzing_structure');
     addLog('AI 分析', '开始分析仓库结构，提取主要语言和技术栈...', { filesToAnalyzeCount: filesToAnalyze.length }, 'info');
 
     try {
@@ -319,28 +290,31 @@ export const Analysis: React.FC = () => {
       }, 'success');
       addLog('AI 分析', 'AI 请求与响应详情', { request: analysis.rawRequest, response: parsedResponse }, 'ai');
 
-      await verifyEntryFiles(repoInfo, analysis.result.potentialEntryFiles, analysis.result, allPaths);
+      await verifyEntryFiles(ds, analysis.result.potentialEntryFiles, analysis.result, allPaths);
     } catch (err: any) {
       console.error("AI Analysis error:", err);
       setAiError('AI 分析失败。' + (err.message || ''));
       addLog('AI 分析', 'AI 分析失败', { error: err.message }, 'error');
+      setWorkflowStatus('error');
     } finally {
       setIsAnalyzing(false);
     }
   };
 
-  const verifyEntryFiles = async (repoInfo: any, potentialFiles: string[], analysisResult: AIAnalysisResult, allPaths: string[]) => {
+  const verifyEntryFiles = async (ds: IDataSource, potentialFiles: string[], analysisResult: AIAnalysisResult, allPaths: string[]) => {
     setIsAnalyzingEntry(true);
     setConfirmedEntryFile(null);
     setSubFunctionAnalysis(null);
+    setWorkflowStatus('verifying_entry');
     
+    const meta = ds.getMeta();
     let foundEntryPath = null;
     let foundEntryContent = null;
 
     for (const filePath of potentialFiles) {
       addLog('入口研判', `开始获取文件内容: ${filePath}`, null, 'info');
       try {
-        const content = await fetchFileContentWithCache(repoInfo.owner, repoInfo.repo, filePath);
+        const content = await fetchFileContentWithCache(filePath);
         
         const lines = content.split('\n');
         let contentToSend = content;
@@ -394,7 +368,7 @@ export const Analysis: React.FC = () => {
         allPaths,
         analysisResult.techStackTags,
         analysisResult.mainLanguages,
-        async (path: string) => fetchFileContentWithCache(repoInfo.owner, repoInfo.repo, path)
+        async (path: string) => fetchFileContentWithCache(path)
       );
       
       if (detectedFramework) {
@@ -412,7 +386,7 @@ export const Analysis: React.FC = () => {
           const bridgeResult = await performBridgeAnalysis(
             detectedFramework,
             allPaths,
-            async (path: string) => fetchFileContentWithCache(repoInfo.owner, repoInfo.repo, path)
+            async (path: string) => fetchFileContentWithCache(path)
           );
           
           if (bridgeResult.entryPoints.length > 0) {
@@ -428,7 +402,7 @@ export const Analysis: React.FC = () => {
               }))
             }, 'success');
             
-            // 使用桥接入口点进行递归分析，传入框架信息
+            // 使用桥接入口点进行递归分析
             await performBridgedRecursiveAnalysis(bridgeResult.entryPoints, analysisResult, detectedFramework);
             return;
           } else {
@@ -444,17 +418,6 @@ export const Analysis: React.FC = () => {
     }
   };
 
-  // 带缓存的文件内容获取
-  const fetchFileContentWithCache = async (owner: string, repo: string, path: string): Promise<string> => {
-    const cacheKey = `${owner}/${repo}/${path}`;
-    if (fileContentCache.current.has(cacheKey)) {
-      return fileContentCache.current.get(cacheKey)!;
-    }
-    const content = await fetchFileContent(owner, repo, path);
-    fileContentCache.current.set(cacheKey, content);
-    return content;
-  };
-
   // 执行递归分析
   const performRecursiveAnalysis = async (
     filePath: string,
@@ -463,6 +426,7 @@ export const Analysis: React.FC = () => {
   ) => {
     setIsAnalyzingSubFunctions(true);
     setAnalysisProgress(null);
+    setWorkflowStatus('analyzing_functions');
     
     const maxDepth = getMaxRecursionDepth();
     addLog('递归分析', `开始递归分析函数调用链，最大深度: ${maxDepth}`, { filePath, maxDepth }, 'info');
@@ -472,16 +436,6 @@ export const Analysis: React.FC = () => {
     const config: RecursiveAnalysisConfig = {
       maxDepth,
       onProgress: (node, action) => {
-        const actionMessages: Record<string, string> = {
-          'start_analyzing': '正在分析',
-          'analysis_complete': '分析完成',
-          'skipped_max_depth': '跳过(达到最大深度)',
-          'skipped_system_function': '跳过(系统函数)',
-          'skipped_drill_down': '跳过(无需下钻)',
-          'skipped_not_found': '跳过(未找到定义)',
-          'error': '分析出错',
-        };
-        
         if (action === 'analysis_complete' || action === 'skipped_max_depth' || action === 'skipped_system_function' || action === 'skipped_drill_down' || action === 'skipped_not_found') {
           analyzedCount++;
         }
@@ -491,10 +445,7 @@ export const Analysis: React.FC = () => {
           count: analyzedCount,
         });
       },
-      fetchFileContent: async (path: string) => {
-        if (!repoInfoRef.current) throw new Error('Repo info not available');
-        return fetchFileContentWithCache(repoInfoRef.current.owner, repoInfoRef.current.repo, path);
-      },
+      fetchFileContent: async (path: string) => fetchFileContentWithCache(path),
     };
 
     try {
@@ -520,19 +471,6 @@ export const Analysis: React.FC = () => {
         subFunctionsCount: initialAnalysis.result.subFunctions.length,
         入口函数描述: initialAnalysis.result.entryFunction.description,
       }, 'success');
-      
-      // AI 请求响应日志
-      if (initialAnalysis.rawRequest) {
-        addLog('AI 请求', `入口函数分析请求`, {
-          model: initialAnalysis.rawRequest.model,
-          promptLength: JSON.stringify(initialAnalysis.rawRequest.messages).length,
-        }, 'ai');
-      }
-      addLog('AI 响应', `入口函数分析响应`, {
-        responseLength: initialAnalysis.rawResponse.length,
-        entryFunction: initialAnalysis.result.entryFunction.name,
-        subFunctions: initialAnalysis.result.subFunctions.map((f: any) => f.name),
-      }, 'ai');
 
       // 创建根节点
       const rootNode: RecursiveAnalysisNode = {
@@ -546,14 +484,12 @@ export const Analysis: React.FC = () => {
         children: [],
       };
 
-      // 递归分析每个子函数（跳过 drillDown === -1 的函数以节省 token）
+      // 递归分析每个子函数
       for (const subFn of initialAnalysis.result.subFunctions) {
-        // 跳过无需分析的函数，不添加到结果中
         if (subFn.drillDown === -1) {
           continue;
         }
 
-        // 定位并分析子函数
         try {
           const childNode = await analyzeSubFunctionRecursively(
             subFn,
@@ -628,13 +564,13 @@ export const Analysis: React.FC = () => {
         setIsAnalyzingModules(false);
       }
       
-      // 保存分析结果到本地
-      if (analysisResult && repoInfoRef.current) {
+      // 保存分析结果到本地（仅 GitHub 项目）
+      if (analysisResult && dsMeta?.type === 'github') {
         try {
           const record = {
             githubUrl: inputUrl,
-            owner: repoInfoRef.current.owner,
-            repo: repoInfoRef.current.repo,
+            owner: dsMeta.owner || '',
+            repo: dsMeta.repo || '',
             summary: analysisResult.summary,
             mainLanguages: analysisResult.mainLanguages,
             techStackTags: analysisResult.techStackTags,
@@ -646,8 +582,8 @@ export const Analysis: React.FC = () => {
             logs,
             markdownReport: generateMarkdownReport({
               githubUrl: inputUrl,
-              owner: repoInfoRef.current.owner,
-              repo: repoInfoRef.current.repo,
+              owner: dsMeta.owner || '',
+              repo: dsMeta.repo || '',
               summary: analysisResult.summary,
               mainLanguages: analysisResult.mainLanguages,
               techStackTags: analysisResult.techStackTags,
@@ -666,7 +602,6 @@ export const Analysis: React.FC = () => {
         }
       }
       
-      // 设置工作流状态为完成
       setWorkflowStatus('completed');
 
     } catch (err: any) {
@@ -686,6 +621,7 @@ export const Analysis: React.FC = () => {
   ) => {
     setIsAnalyzingSubFunctions(true);
     setAnalysisProgress(null);
+    setWorkflowStatus('analyzing_functions');
     
     const maxDepth = getMaxRecursionDepth();
     addLog('桥接分析', `开始桥接模式递归分析，发现 ${entryPoints.length} 个入口点`, { maxDepth }, 'info');
@@ -706,14 +642,10 @@ export const Analysis: React.FC = () => {
           count: analyzedCount,
         });
       },
-      fetchFileContent: async (path: string) => {
-        if (!repoInfoRef.current) throw new Error('Repo info not available');
-        return fetchFileContentWithCache(repoInfoRef.current.owner, repoInfoRef.current.repo, path);
-      },
+      fetchFileContent: async (path: string) => fetchFileContentWithCache(path),
     };
 
     try {
-      // 使用新的桥接分析函数
       const rootNode = await bridgedRecursiveAnalyze(
         entryPoints,
         config,
@@ -734,7 +666,7 @@ export const Analysis: React.FC = () => {
         最大深度: stats.maxDepthReached,
       }, 'success');
       
-      // 开始模块分析
+      // 模块分析
       setWorkflowStatus('analyzing_modules');
       setIsAnalyzingModules(true);
       addLog('模块划分', '开始分析功能模块划分...', null, 'info');
@@ -765,34 +697,6 @@ export const Analysis: React.FC = () => {
         setIsAnalyzingModules(false);
       }
       
-      // 保存分析结果
-      if (analysisResult && repoInfoRef.current) {
-        try {
-          const record = {
-            githubUrl: inputUrl,
-            owner: repoInfoRef.current.owner,
-            repo: repoInfoRef.current.repo,
-            summary: analysisResult.summary,
-            mainLanguages: analysisResult.mainLanguages,
-            techStackTags: analysisResult.techStackTags,
-            confirmedEntryFile,
-            filePaths: allFilePathsRef.current,
-            callChainTree: rootNode,
-            modules,
-            functionModuleMap,
-            logs,
-            frameworkInfo,
-            bridgeEntryPoints: entryPoints,
-            isBridged: true,
-            markdownReport: '',
-          };
-          saveProject(record);
-          addLog('保存记录', '分析结果已保存到本地', null, 'success');
-        } catch (e: any) {
-          addLog('保存记录', '保存失败', { error: e.message }, 'error');
-        }
-      }
-      
       setWorkflowStatus('completed');
 
     } catch (err: any) {
@@ -814,7 +718,6 @@ export const Analysis: React.FC = () => {
   ): Promise<RecursiveAnalysisNode> => {
     const maxDepth = getMaxRecursionDepth();
     
-    // 检查深度限制
     if (depth > maxDepth) {
       return {
         id: Math.random().toString(36).substring(2, 9),
@@ -829,17 +732,15 @@ export const Analysis: React.FC = () => {
       };
     }
 
-    // 尝试获取文件内容并定位函数
     let foundContent: string | null = null;
     let foundFile: string = subFn.file;
     let foundStartLine: number | undefined = undefined;
     
-    // 阶段1: 在父文件中搜索
+    // 在父文件中搜索
     try {
       const parentContent = await config.fetchFileContent(parentFilePath);
       const lines = parentContent.split('\n');
       
-      // 简单的函数搜索
       const functionPatterns = [
         new RegExp(`(?:function|const|let|var)\\s+${subFn.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*[=(]`, 'm'),
         new RegExp(`${subFn.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*\\([^)]*\\)\\s*{`, 'm'),
@@ -851,7 +752,6 @@ export const Analysis: React.FC = () => {
           const beforeMatch = parentContent.substring(0, match.index);
           const startLine = beforeMatch.split('\n').length;
           
-          // 提取函数内容（简单实现）
           let braceCount = 0;
           let endLine = startLine;
           let foundStart = false;
@@ -877,10 +777,10 @@ export const Analysis: React.FC = () => {
         }
       }
     } catch (e) {
-      // 继续尝试其他方法
+      // 继续
     }
 
-    // 阶段2: 尝试猜测的文件
+    // 尝试猜测的文件
     if (!foundContent && subFn.file && subFn.file !== 'unknown') {
       try {
         const fileContent = await config.fetchFileContent(subFn.file);
@@ -922,11 +822,10 @@ export const Analysis: React.FC = () => {
           }
         }
       } catch (e) {
-        // 继续尝试
+        // 继续
       }
     }
 
-    // 如果找不到函数定义
     if (!foundContent) {
       return {
         id: Math.random().toString(36).substring(2, 9),
@@ -941,7 +840,6 @@ export const Analysis: React.FC = () => {
       };
     }
 
-    // 分析函数调用
     config.onProgress?.({
       id: Math.random().toString(36).substring(2, 9),
       functionName: subFn.name,
@@ -976,14 +874,11 @@ export const Analysis: React.FC = () => {
 
       config.onProgress?.(node, 'analysis_complete');
 
-      // 递归分析子函数（跳过 drillDown === -1 的函数以节省 token）
       for (const childFn of analysis.result.subFunctions) {
-        // 跳过无需分析的函数，不添加到结果中
         if (childFn.drillDown === -1) {
           continue;
         }
         
-        // 检查深度限制
         if (depth >= maxDepth) {
           node.children.push({
             id: Math.random().toString(36).substring(2, 9),
@@ -1028,12 +923,25 @@ export const Analysis: React.FC = () => {
   const handleAnalyze = (e: React.FormEvent) => {
     e.preventDefault();
     if (inputUrl.trim()) {
-      navigate(`/analyze?url=${encodeURIComponent(inputUrl)}`);
+      // 判断是 GitHub URL 还是本地路径
+      if (inputUrl.includes('github.com')) {
+        const config = encodeURIComponent(JSON.stringify({
+          type: 'github',
+          githubUrl: inputUrl,
+          owner: inputUrl.split('/').slice(-2)[0],
+          repo: inputUrl.split('/').slice(-1)[0],
+        }));
+        navigate(`/analyze?ds=${config}`);
+      } else {
+        // 本地路径需要先通过 API 创建会话
+        addLog('错误', '请从首页选择本地项目目录', null, 'error');
+      }
     }
   };
 
   const handleSelectFile = async (node: FileNode, lineToHighlight?: number) => {
     if (node.type === 'tree') return;
+    if (!dataSource) return;
     
     setSelectedFile(node);
     setFileError('');
@@ -1041,13 +949,9 @@ export const Analysis: React.FC = () => {
     setFileContent('');
     setHighlightLine(undefined);
 
-    const repoInfo = parseGithubUrl(urlParam);
-    if (!repoInfo) return;
-
     try {
-      const content = await fetchFileContentWithCache(repoInfo.owner, repoInfo.repo, node.path);
+      const content = await fetchFileContentWithCache(node.path);
       setFileContent(content);
-      // 设置高亮行（延迟设置以确保内容渲染完成）
       if (lineToHighlight) {
         setTimeout(() => setHighlightLine(lineToHighlight), 100);
       }
@@ -1058,11 +962,9 @@ export const Analysis: React.FC = () => {
     }
   };
 
-  // 处理全景图节点点击，打开对应源代码文件并定位行号
   const handlePanoramaNodeClick = async (filePath: string, functionName: string, startLine?: number) => {
     if (!filePath || filePath === 'unknown') return;
     
-    // 检查文件是否已经在文件树中
     const findFileInNodes = (nodes: FileNode[], path: string): FileNode | null => {
       for (const node of nodes) {
         if (node.path === path && node.type === 'blob') return node;
@@ -1076,10 +978,8 @@ export const Analysis: React.FC = () => {
     
     const fileNode = findFileInNodes(nodes, filePath);
     if (fileNode) {
-      // 文件在文件树中，直接选中并设置高亮行
       await handleSelectFile(fileNode, startLine);
     } else {
-      // 文件不在文件树中，创建临时节点
       const tempNode: FileNode = {
         path: filePath,
         name: filePath.split('/').pop() || filePath,
@@ -1119,6 +1019,43 @@ export const Analysis: React.FC = () => {
     return map[ext] || 'text';
   };
 
+  // 保存分析结果
+  const saveAnalysisResult = useCallback(() => {
+    if (!aiAnalysis || dsMeta?.type !== 'github') return;
+    
+    const record = {
+      githubUrl: inputUrl,
+      owner: dsMeta.owner || '',
+      repo: dsMeta.repo || '',
+      summary: aiAnalysis.summary,
+      mainLanguages: aiAnalysis.mainLanguages,
+      techStackTags: aiAnalysis.techStackTags,
+      confirmedEntryFile,
+      filePaths: allFilePathsRef.current,
+      callChainTree: subFunctionAnalysis,
+      modules,
+      functionModuleMap,
+      logs,
+      markdownReport: generateMarkdownReport({
+        githubUrl: inputUrl,
+        owner: dsMeta.owner || '',
+        repo: dsMeta.repo || '',
+        summary: aiAnalysis.summary,
+        mainLanguages: aiAnalysis.mainLanguages,
+        techStackTags: aiAnalysis.techStackTags,
+        confirmedEntryFile,
+        filePaths: allFilePathsRef.current,
+        callChainTree: subFunctionAnalysis,
+        modules,
+        functionModuleMap,
+        logs,
+      }),
+    };
+    
+    saveProject(record);
+    addLog('保存记录', '分析结果已保存到本地', null, 'success');
+  }, [aiAnalysis, confirmedEntryFile, subFunctionAnalysis, modules, functionModuleMap, logs, inputUrl, dsMeta]);
+
   return (
     <div className="h-screen bg-zinc-950 text-zinc-100 flex flex-col overflow-hidden">
       {/* Header */}
@@ -1130,18 +1067,33 @@ export const Analysis: React.FC = () => {
           <ArrowLeft size={20} />
         </button>
         <div className="flex items-center space-x-2 font-semibold text-lg">
-          <Github size={24} />
+          {dsMeta?.type === 'local' ? (
+            <FolderOpen size={24} className="text-emerald-400" />
+          ) : (
+            <Github size={24} />
+          )}
           <span>RepoLens</span>
+          {dsMeta && (
+            <span className="ml-2 text-sm text-zinc-400 font-normal">
+              {dsMeta.displayName}
+            </span>
+          )}
           {historyRecord && (
             <span className="ml-2 px-2 py-0.5 bg-emerald-500/10 text-emerald-400 text-xs rounded-full border border-emerald-500/20 flex items-center">
               <History size={10} className="mr-1" />
               历史记录
             </span>
           )}
+          {dsMeta?.type === 'local' && (
+            <span className="ml-2 px-2 py-0.5 bg-emerald-500/10 text-emerald-400 text-xs rounded-full border border-emerald-500/20 flex items-center">
+              <FolderOpen size={10} className="mr-1" />
+              本地
+            </span>
+          )}
         </div>
         
         <div className="ml-auto flex items-center space-x-3 text-sm">
-          {aiAnalysis && !historyRecord && (
+          {aiAnalysis && dsMeta?.type === 'github' && !historyRecord && (
             <button 
               onClick={saveAnalysisResult}
               className="flex items-center px-3 py-1.5 rounded-md transition-colors text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800"
@@ -1189,7 +1141,7 @@ export const Analysis: React.FC = () => {
                 type="text"
                 value={inputUrl}
                 onChange={(e) => setInputUrl(e.target.value)}
-                placeholder="https://github.com/..."
+                placeholder={dsMeta?.type === 'local' ? '本地项目路径' : 'https://github.com/...'}
                 className="w-full bg-zinc-900 border border-zinc-800 rounded-lg py-2.5 pl-10 pr-4 text-sm text-zinc-100 placeholder-zinc-500 focus:outline-none focus:ring-2 focus:ring-blue-500/50 focus:border-blue-500 transition-all"
               />
               <Search size={16} className="absolute left-3 top-3 text-zinc-500" />
@@ -1218,7 +1170,6 @@ export const Analysis: React.FC = () => {
                 </span>
               </div>
               
-              {/* Progress indicator */}
               {workflowStatus !== 'completed' && workflowStatus !== 'error' && (
                 <div className="flex items-center space-x-2 text-xs text-zinc-500">
                   <Loader2 size={12} className="animate-spin" />
@@ -1226,7 +1177,6 @@ export const Analysis: React.FC = () => {
                 </div>
               )}
               
-              {/* Workflow steps */}
               <div className="mt-2 flex flex-wrap gap-1">
                 {['loading_tree', 'analyzing_structure', 'verifying_entry', 'analyzing_functions', 'analyzing_modules'].map((step, index) => {
                   const stepLabels: Record<string, string> = {
@@ -1270,7 +1220,6 @@ export const Analysis: React.FC = () => {
               </div>
               
               <div className="space-y-2">
-                {/* All modules button */}
                 <button
                   onClick={() => setSelectedModuleId(null)}
                   className={`w-full text-left p-2 rounded-lg transition-colors text-sm ${
@@ -1287,7 +1236,6 @@ export const Analysis: React.FC = () => {
                   </div>
                 </button>
                 
-                {/* Individual modules */}
                 {modules.map((module) => {
                   const colorInfo = MODULE_COLORS.find(c => c.name === module.color) || MODULE_COLORS[0];
                   const isSelected = selectedModuleId === module.id;
@@ -1391,7 +1339,7 @@ export const Analysis: React.FC = () => {
                       </div>
                       {isBridged && bridgeEntryPoints.length > 0 && (
                         <div className="text-xs text-zinc-400">
-                          发现 {bridgeEntryPoints.length} 个业务入口点 (Controller)
+                          发现 {bridgeEntryPoints.length} 个业务入口点
                           <div className="mt-2 flex flex-wrap gap-1">
                             {bridgeEntryPoints.slice(0, 5).map(ep => (
                               ep.route && (
@@ -1522,7 +1470,7 @@ export const Analysis: React.FC = () => {
                 />
               ) : (
                 <div className="h-full flex items-center justify-center text-zinc-500 text-sm p-4 text-center">
-                  输入有效的 GitHub URL 以查看文件
+                  输入有效的项目路径以查看文件
                 </div>
               )}
             </div>
