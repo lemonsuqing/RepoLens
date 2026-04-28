@@ -573,15 +573,18 @@ export const Analysis: React.FC = () => {
       // 保存分析结果到本地
       if (analysisResult) {
         try {
+          // 从数据源获取最新的元信息（避免状态更新延迟问题）
+          const meta = dataSourceRef.current?.getMeta();
+          
           const record = {
-            type: dsMeta?.type || 'github',
+            type: meta?.type || dsMeta?.type || 'github',
             // GitHub 项目字段
-            githubUrl: dsMeta?.type === 'github' ? inputUrl : undefined,
-            owner: dsMeta?.owner,
-            repo: dsMeta?.repo,
+            githubUrl: meta?.type === 'github' ? inputUrl : dsMeta?.type === 'github' ? inputUrl : undefined,
+            owner: meta?.owner || dsMeta?.owner,
+            repo: meta?.repo || dsMeta?.repo,
             // 本地项目字段
-            localPath: dsMeta?.type === 'local' ? dsMeta.localPath : undefined,
-            projectName: dsMeta?.type === 'local' ? dsMeta.displayName : undefined,
+            localPath: meta?.type === 'local' ? meta.localPath : dsMeta?.type === 'local' ? dsMeta.localPath : undefined,
+            projectName: meta?.type === 'local' ? meta.displayName : dsMeta?.type === 'local' ? dsMeta.displayName : undefined,
             // 公共字段
             summary: analysisResult.summary,
             mainLanguages: analysisResult.mainLanguages,
@@ -593,9 +596,9 @@ export const Analysis: React.FC = () => {
             functionModuleMap: currentFunctionModuleMap,
             logs,
             markdownReport: generateMarkdownReport({
-              githubUrl: dsMeta?.type === 'github' ? inputUrl : '',
-              owner: dsMeta?.owner || '',
-              repo: dsMeta?.repo || '',
+              githubUrl: meta?.type === 'github' || dsMeta?.type === 'github' ? inputUrl : '',
+              owner: meta?.owner || dsMeta?.owner || '',
+              repo: meta?.repo || dsMeta?.repo || '',
               summary: analysisResult.summary,
               mainLanguages: analysisResult.mainLanguages,
               techStackTags: analysisResult.techStackTags,
@@ -1033,17 +1036,21 @@ export const Analysis: React.FC = () => {
 
   // 保存分析结果
   const saveAnalysisResult = useCallback(() => {
-    if (!aiAnalysis || !dsMeta) return;
+    if (!aiAnalysis) return;
+    
+    // 优先从数据源获取元信息，备用使用状态
+    const meta = dataSourceRef.current?.getMeta() || dsMeta;
+    if (!meta) return;
     
     const record = {
-      type: dsMeta.type,
+      type: meta.type,
       // GitHub 项目字段
-      githubUrl: dsMeta.type === 'github' ? inputUrl : undefined,
-      owner: dsMeta.owner,
-      repo: dsMeta.repo,
+      githubUrl: meta.type === 'github' ? inputUrl : undefined,
+      owner: meta.owner,
+      repo: meta.repo,
       // 本地项目字段
-      localPath: dsMeta.type === 'local' ? dsMeta.localPath : undefined,
-      projectName: dsMeta.type === 'local' ? dsMeta.displayName : undefined,
+      localPath: meta.type === 'local' ? meta.localPath : undefined,
+      projectName: meta.type === 'local' ? meta.displayName : undefined,
       // 公共字段
       summary: aiAnalysis.summary,
       mainLanguages: aiAnalysis.mainLanguages,
@@ -1055,9 +1062,9 @@ export const Analysis: React.FC = () => {
       functionModuleMap,
       logs,
       markdownReport: generateMarkdownReport({
-        githubUrl: dsMeta.type === 'github' ? inputUrl : '',
-        owner: dsMeta.owner || '',
-        repo: dsMeta.repo || '',
+        githubUrl: meta.type === 'github' ? inputUrl : '',
+        owner: meta.owner || '',
+        repo: meta.repo || '',
         summary: aiAnalysis.summary,
         mainLanguages: aiAnalysis.mainLanguages,
         techStackTags: aiAnalysis.techStackTags,

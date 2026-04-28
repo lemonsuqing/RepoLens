@@ -151,12 +151,31 @@ export const Home: React.FC = () => {
         fromHistory: 'true',
       }))}`);
     } else {
-      // GitHub 项目
+      // GitHub 项目 - 确保 owner/repo 存在
+      let owner = record.owner;
+      let repo = record.repo;
+      let githubUrl = record.githubUrl;
+      
+      // 如果缺少 owner/repo，尝试从 githubUrl 解析
+      if ((!owner || !repo) && githubUrl) {
+        const parsed = parseGithubUrl(githubUrl);
+        if (parsed) {
+          owner = parsed.owner;
+          repo = parsed.repo;
+        }
+      }
+      
+      // 如果还是没有，无法加载
+      if (!owner || !repo) {
+        setError('无法加载该项目：缺少仓库信息');
+        return;
+      }
+      
       const config = serializeDataSourceConfig({
         type: 'github',
-        githubUrl: record.githubUrl,
-        owner: record.owner,
-        repo: record.repo,
+        githubUrl: githubUrl || `https://github.com/${owner}/${repo}`,
+        owner,
+        repo,
       });
       navigate(`/analyze?ds=${config}&fromHistory=true`);
     }
@@ -380,8 +399,22 @@ export const Home: React.FC = () => {
                         )}
                         <span className="font-semibold text-zinc-100 truncate">
                           {record.type === 'local' 
-                            ? record.projectName 
-                            : `${record.owner}/${record.repo}`}
+                            ? record.projectName || '本地项目'
+                            : (() => {
+                                // 如果 owner/repo 存在，直接显示
+                                if (record.owner && record.repo) {
+                                  return `${record.owner}/${record.repo}`;
+                                }
+                                // 否则尝试从 githubUrl 解析
+                                if (record.githubUrl) {
+                                  const parsed = parseGithubUrl(record.githubUrl);
+                                  if (parsed) {
+                                    return `${parsed.owner}/${parsed.repo}`;
+                                  }
+                                }
+                                // 都没有，显示默认值
+                                return 'GitHub 项目';
+                              })()}
                         </span>
                         {record.type === 'local' && (
                           <span className="px-2 py-0.5 bg-emerald-500/10 text-emerald-400 text-xs rounded-full border border-emerald-500/20">
